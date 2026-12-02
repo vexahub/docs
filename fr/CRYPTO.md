@@ -1,6 +1,6 @@
 # VexaHub - Spécification cryptographique
 
-> **Version du document :** 33
+> **Version du document :** 34
 >
 > **Version du protocole :** 1
 >
@@ -1081,7 +1081,7 @@ Procédure de reprise :
        { "to_offset": <aligned_off> }
    ```
 
-   Le serveur **DOIT** vérifier que le décalage demandé est aligné sur une part de stockage, tronquer l'objet de stockage sous-jacent, mettre à jour `tus_uploads.upload_offset`, et répondre 204.
+   Le serveur **DOIT** vérifier que le décalage demandé est aligné sur une part de stockage, tronquer l'objet de stockage sous-jacent, y ramener le décalage de l'envoi, et répondre 204. Un décalage non aligné sur une part de stockage est refusé avec `HTTP 400 Bad Request`, dont `params.earliestValidOffset` donne le début de la dernière part de stockage complétée.
 
 4. Le client reprend avec `PATCH` depuis `aligned_off`, en re-dérivant chaque nonce de segment depuis `(generation, segment_index)` tel que défini en [§6.2](#62-dérivation-de-nonce-par-segment).
 
@@ -1129,16 +1129,18 @@ Le serveur **DOIT** :
 
 1. Vérifier que `to_offset` satisfait toutes les conditions suivantes :
    - `to_offset = 0`, OU `to_offset = k x SEGMENT_CIPHERTEXT_SIZE_FULL` pour un entier positif `k`.
-   - `to_offset <= tus_uploads.upload_length`.
-   - `to_offset <= tus_uploads.upload_offset`.
+   - `to_offset <=` l'`Upload-Length` de l'envoi.
+   - `to_offset <=` l'`Upload-Offset` courant de l'envoi.
 
    Rejeter avec `HTTP 400 Bad Request` en cas d'échec.
 
-2. Vérifier que le décalage demandé tombe sur ou après la limite de la dernière partie multipart complétée. Si le décalage demandé tombe **à l'intérieur** d'une partie complétée, retourner `HTTP 409 Conflict` avec un corps de réponse indiquant le décalage de rembobinage valide le plus ancien (le début de la dernière partie complétée). Avec des parties alignées sur les segments et des requêtes `PATCH` à segments complets, un rembobinage dans une partie complétée ne devrait jamais survenir. Le serveur **NE DOIT PAS** tenter de re-envoyer ou de reconstruire des parties.
+2. Vérifier que le décalage demandé tombe sur ou après la limite de la dernière partie multipart complétée. Si le décalage demandé tombe **à l'intérieur** d'une partie complétée, retourner `HTTP 409 Conflict` dont `params.earliestValidOffset` donne le décalage de rembobinage valide le plus ancien (le début de la dernière partie complétée). Avec des parties alignées sur les segments et des requêtes `PATCH` à segments complets, un rembobinage dans une partie complétée ne devrait jamais survenir. Le serveur **NE DOIT PAS** tenter de re-envoyer ou de reconstruire des parties.
+
+   Vérifier ensuite que `to_offset` est aligné sur une part de stockage ([§6.5.7](#657-alignement-de-reprise)). Sinon, rejeter avec `HTTP 400 Bad Request` dont `params.earliestValidOffset` donne le début de la dernière partie complétée.
 
 3. Supprimer l'objet de partie incomplète (`{upload_id}.part`) s'il en existe un.
 
-4. Mettre à jour `tus_uploads.upload_offset` à `to_offset`.
+4. Ramener l'`Upload-Offset` de l'envoi à `to_offset`.
 
 5. Répondre `204 No Content`.
 
@@ -3083,6 +3085,7 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 
 ## Historique des modifications
 
+- **34 :** un rembobinage refusé donne le décalage valide le plus ancien dans `params.earliestValidOffset`, et un décalage de rembobinage est aligné sur une part de stockage (§6.5.7, §6.5.7.1).
 - **33 :** la recherche d'envoi prend la longueur chiffrée, répond toujours avec l'envoi trouvé ou `null`, et donne la taille de part de stockage de l'envoi (§6.5.6). La taille de part grandit avec la longueur de l'envoi : le client utilise celle que donne la recherche, jamais une constante (§6.5.7). Une version est refusée quand le fichier n'est pas dans la collection que nomme l'envoi, déplacé avant la requête ou pendant l'attente du verrou, et la génération de la clé de collection est lue une fois le verrou tenu (§6.5.6.1).
 - **32 :** la suppression de compte révoque d'un coup les liens publics et les partages du compte : plus rien n'en est servi pendant qu'une procédure de modération retient ses données, et une décision annulée ne restaure jamais l'un de ses liens (§19.3). Le cookie de session expire 24 heures après la dernière activité (§9.1).
 - **31 :** une réauthentification récente de la session est aussi exigée pour activer la 2FA et pour désactiver ou effacer le journal d'audit (§9.9). Une session persistante ne se crée que dans les 10 minutes qui suivent l'ouverture de la session (§9.2). Un journal de requêtes garde la méthode, le chemin et le statut, tokens masqués (§16.8). Une procédure de modération non close retient la purge des données d'un compte supprimé (§19.3).

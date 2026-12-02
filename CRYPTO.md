@@ -1,6 +1,6 @@
 # VexaHub - Cryptography Specification
 
-> **Document version:** 33
+> **Document version:** 34
 >
 > **Protocol version:** 1
 >
@@ -1086,7 +1086,7 @@ Resume procedure:
        { "to_offset": <aligned_off> }
    ```
 
-   The server **MUST** verify the requested offset is storage-part-aligned, truncate the underlying storage object, update `tus_uploads.upload_offset`, and respond 204.
+   The server **MUST** verify the requested offset is storage-part-aligned, truncate the underlying storage object, set the offset of the upload to it, and respond 204. An offset that is not storage-part-aligned is refused with `HTTP 400 Bad Request`, whose `params.earliestValidOffset` gives the start of the last completed storage part.
 
 4. Client resumes with `PATCH` from `aligned_off`, re-deriving each segment nonce from `(generation, segment_index)` as defined in [§6.2](#62-per-segment-nonce-derivation).
 
@@ -1134,16 +1134,18 @@ The server **MUST**:
 
 1. Verify `to_offset` satisfies all of:
    - `to_offset = 0`, OR `to_offset = k x SEGMENT_CIPHERTEXT_SIZE_FULL` for some positive integer `k`.
-   - `to_offset <= tus_uploads.upload_length`.
-   - `to_offset <= tus_uploads.upload_offset`.
+   - `to_offset <=` the `Upload-Length` of the upload.
+   - `to_offset <=` the current `Upload-Offset` of the upload.
 
    Reject with `HTTP 400 Bad Request` on any failure.
 
-2. Verify the requested offset falls on or after the boundary of the last completed multipart part. If the requested offset falls **inside** a completed part, return `HTTP 409 Conflict` with a response body indicating the earliest valid rewind offset (the start of the last completed part). With segment-aligned parts and complete-segment `PATCH` requests, a rewind into a completed part should never occur. The server **MUST NOT** attempt to re-upload or reconstruct parts.
+2. Verify the requested offset falls on or after the boundary of the last completed multipart part. If the requested offset falls **inside** a completed part, return `HTTP 409 Conflict` whose `params.earliestValidOffset` gives the earliest valid rewind offset (the start of the last completed part). With segment-aligned parts and complete-segment `PATCH` requests, a rewind into a completed part should never occur. The server **MUST NOT** attempt to re-upload or reconstruct parts.
+
+   Then verify `to_offset` is storage-part-aligned ([§6.5.7](#657-resume-alignment)). Otherwise reject with `HTTP 400 Bad Request` whose `params.earliestValidOffset` gives the start of the last completed part.
 
 3. Delete the incomplete part object (`{upload_id}.part`) if one exists.
 
-4. Update `tus_uploads.upload_offset` to `to_offset`.
+4. Set the `Upload-Offset` of the upload to `to_offset`.
 
 5. Respond `204 No Content`.
 
@@ -3251,6 +3253,7 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 
 ## Changelog
 
+- **34:** a refused rewind gives the earliest valid offset in `params.earliestValidOffset`, and a rewind offset is storage-part-aligned (§6.5.7, §6.5.7.1).
 - **33:** the upload lookup takes the ciphertext length, always answers with the upload found or `null`, and gives the storage part size of the upload (§6.5.6). The storage part size grows with the length of the upload: the client uses the one the lookup gives, never a constant (§6.5.7). A version is refused when the file is not in the collection the upload names, moved before the request or during the wait for the lock, and the collection key generation is read once the lock is held (§6.5.6.1).
 - **32:** account deletion revokes the public links and the shares of the account at once, so nothing of it is served while a moderation case holds its data, and a reversed decision never restores one of its links (§19.3). The session cookie expires 24 hours after the last activity (§9.1).
 - **31:** a recent reauthentication of the session is also required to enable 2FA and to disable or clear the audit log (§9.9). A persistent session is created only within 10 minutes of the opening of the session (§9.2). A request log keeps the method, the path and the status, with tokens masked (§16.8). A moderation case not closed holds the data purge of a deleted account (§19.3).
