@@ -1,6 +1,6 @@
 # VexaHub - Cryptography Specification
 
-> **Document version:** 34
+> **Document version:** 35
 >
 > **Protocol version:** 1
 >
@@ -654,7 +654,7 @@ When the server marks:
 - **Owner revocation:** `DELETE /api/v1/storage/files/{id}/links/{linkId}` or `DELETE /api/v1/storage/collections/{id}/links/{linkId}`. In one transaction, under the lock of the target, the server sets `revoked_at` and `owner_revoked_at` and marks the target, unless it is marked already. Its **visitors are refused immediately**. The owner can revoke any link it has not revoked yet: active, expired, used up or suspended. A link its owner revoked already answers HTTP 404.
 - **Last download:** the download that reaches `max_downloads` marks the target in the transaction that counts it.
 - **Expiry:** a server job marks the targets of the expired links every minute. The link refuses its visitors from its `expires_at`, but until the job a version can still keep the key.
-- **Refused download:** a refused or interrupted download gives its count back, under the lock of the target. A marked link loses its mark, unless the target key took a new generation meanwhile: the link has no copy of it, so the download counts as used and the mark stays. A used up link serves again, an expired one is marked again by the next job. The mark of the target stays: at worst one more rotation.
+- **Refused download:** a download refused before it starts gives its count back, under the lock of the target. A marked link loses its mark, unless the target key took a new generation meanwhile: the link has no copy of it, so the download counts as used and the mark stays. A used up link serves again, an expired one is marked again by the next job. The mark of the target stays: at worst one more rotation. A download cut or cancelled keeps its count, and its resumes take none.
 
 Every mark takes the lock of the target before the row of the link, the lock every write adding a generation takes. A write in progress finishes first, the next one sees the mark.
 
@@ -3253,6 +3253,7 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 
 ## Changelog
 
+- **35:** a download of a public link counts once (§5.11): a download refused before it starts gives its count back, a cut or a cancel keeps it, and its resumes take none.
 - **34:** a refused rewind gives the earliest valid offset in `params.earliestValidOffset`, and a rewind offset is storage-part-aligned (§6.5.7, §6.5.7.1).
 - **33:** the upload lookup takes the ciphertext length, always answers with the upload found or `null`, and gives the storage part size of the upload (§6.5.6). The storage part size grows with the length of the upload: the client uses the one the lookup gives, never a constant (§6.5.7). A version is refused when the file is not in the collection the upload names, moved before the request or during the wait for the lock, and the collection key generation is read once the lock is held (§6.5.6.1).
 - **32:** account deletion revokes the public links and the shares of the account at once, so nothing of it is served while a moderation case holds its data, and a reversed decision never restores one of its links (§19.3). The session cookie expires 24 hours after the last activity (§9.1).

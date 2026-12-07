@@ -1,6 +1,6 @@
 # VexaHub - Spécification cryptographique
 
-> **Version du document :** 34
+> **Version du document :** 35
 >
 > **Version du protocole :** 1
 >
@@ -649,7 +649,7 @@ Quand le serveur marque :
 - **Révocation par le propriétaire :** `DELETE /api/v1/storage/files/{id}/links/{linkId}` ou `DELETE /api/v1/storage/collections/{id}/links/{linkId}`. Dans une seule transaction, sous le verrou de la cible, le serveur pose `revoked_at` et `owner_revoked_at` et marque la cible, sauf si elle l'est déjà. Ses **visiteurs sont refusés immédiatement**. Le propriétaire peut révoquer tout lien qu'il n'a pas encore révoqué : actif, expiré, épuisé ou suspendu. Un lien déjà révoqué par son propriétaire répond HTTP 404.
 - **Dernier téléchargement :** le téléchargement qui atteint `max_downloads` marque la cible dans la transaction qui le compte.
 - **Expiration :** une tâche serveur marque les cibles des liens expirés toutes les minutes. Le lien refuse ses visiteurs dès son `expires_at`, mais jusqu'à la tâche une version peut encore garder la clé.
-- **Téléchargement refusé :** un téléchargement refusé ou interrompu est décompté, sous le verrou de la cible. Un lien marqué perd sa marque, sauf si la clé de la cible a pris une nouvelle génération entre-temps : le lien n'en a pas de copie, donc le téléchargement compte comme utilisé et la marque reste. Un lien épuisé sert de nouveau, un lien expiré est marqué de nouveau par la tâche suivante. La marque de la cible reste : au pire une rotation de plus.
+- **Téléchargement refusé :** un téléchargement refusé avant de commencer est décompté, sous le verrou de la cible. Un lien marqué perd sa marque, sauf si la clé de la cible a pris une nouvelle génération entre-temps : le lien n'en a pas de copie, donc le téléchargement compte comme utilisé et la marque reste. Un lien épuisé sert de nouveau, un lien expiré est marqué de nouveau par la tâche suivante. La marque de la cible reste : au pire une rotation de plus. Un téléchargement coupé ou annulé garde son décompte, et ses reprises n'en prennent aucun.
 
 Chaque marque prend le verrou de la cible avant la ligne du lien, le verrou que prend chaque écriture qui ajoute une génération. Une écriture en cours se termine d'abord, la suivante voit la marque.
 
@@ -3085,6 +3085,7 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 
 ## Historique des modifications
 
+- **35 :** un téléchargement d'un lien public compte une fois (§5.11) : un téléchargement refusé avant de commencer est décompté, une coupure ou une annulation garde son décompte, et ses reprises n'en prennent aucun.
 - **34 :** un rembobinage refusé donne le décalage valide le plus ancien dans `params.earliestValidOffset`, et un décalage de rembobinage est aligné sur une part de stockage (§6.5.7, §6.5.7.1).
 - **33 :** la recherche d'envoi prend la longueur chiffrée, répond toujours avec l'envoi trouvé ou `null`, et donne la taille de part de stockage de l'envoi (§6.5.6). La taille de part grandit avec la longueur de l'envoi : le client utilise celle que donne la recherche, jamais une constante (§6.5.7). Une version est refusée quand le fichier n'est pas dans la collection que nomme l'envoi, déplacé avant la requête ou pendant l'attente du verrou, et la génération de la clé de collection est lue une fois le verrou tenu (§6.5.6.1).
 - **32 :** la suppression de compte révoque d'un coup les liens publics et les partages du compte : plus rien n'en est servi pendant qu'une procédure de modération retient ses données, et une décision annulée ne restaure jamais l'un de ses liens (§19.3). Le cookie de session expire 24 heures après la dernière activité (§9.1).
