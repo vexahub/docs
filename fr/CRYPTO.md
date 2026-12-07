@@ -1,6 +1,6 @@
 # VexaHub - Spécification cryptographique
 
-> **Version du document :** 35
+> **Version du document :** 36
 >
 > **Version du protocole :** 1
 >
@@ -691,15 +691,39 @@ Décalage  Taille  Champ
 0         4       Magique "VXSI" (0x56 0x58 0x53 0x49)
 4         1       Version de format (0x01)
 5         1       Identifiant d'algorithme (0x01)
-6         24      Nonce (aléatoire, nouveau à chaque écriture)
-30        N+16    Texte chiffré (CBOR canonique) + tag
+6         1       Identifiant de compression (0x01 = deflate-raw)
+7         2       Nombre de blocs B (uint16 big-endian, au moins 1)
+9         ...     B blocs : nonce (24, aléatoire) ‖ texte chiffré ‖ tag (16)
 --------
-Minimum : 46 octets. Maximum accepté par le serveur : 50 Mio.
+Taille : 9 + 40 x B + P octets, P étant la longueur du clair rembourré ci-dessous.
 ```
 
+**Encodage**, dans cet ordre :
+
+1. Les documents en CBOR canonique (ci-dessous).
+2. Compressés en deflate-raw ([RFC 1951][deflate_rfc], sans enveloppe zlib ni gzip) : `C`, de longueur `Lc`.
+3. Cadrés et rembourrés : `uint32_be(Lc) ‖ C ‖ octets nuls`, jusqu'à `P = Padmé(4 + Lc)` octets.
+4. Découpés en blocs de 4 Mio (4 194 304 octets) de clair : chaque bloc contient exactement 4 Mio sauf le dernier, qui contient le reste (au moins 1 octet). `B = ceil(P / 4 Mio)`.
+5. Chaque bloc chiffré en XChaCha20-Poly1305 sous `searchIndexKey`, avec son propre nonce aléatoire.
+
 ```rs
-AAD = en-tête (6 octets) ‖ user_id (16 octets, UUID brut) // 22 octets
+AAD(i) = en-tête (9 octets) ‖ user_id (16 octets, UUID brut) ‖ uint16_be(i) // 27 octets, i = indice du bloc à partir de 0
 ```
+
+Le nombre de blocs est dans l'en-tête et l'indice de chaque bloc dans son AAD : un bloc retiré, répété ou déplacé ne se déchiffre pas.
+
+```rs
+Padmé(N), N >= 2 :
+    E = floor(log2(N))
+    S = floor(log2(E)) + 1
+    Z = E - S
+    Padmé(N) = N                      si Z <= 0
+    Padmé(N) = ceil(N / 2^Z) x 2^Z    sinon
+```
+
+Padmé arrondit la longueur au multiple de `2^Z` supérieur : au plus environ 12 % d'octets en plus, et la taille indique l'ordre de grandeur de l'index, pas sa longueur exacte.
+
+**Décodage :** un lecteur **DOIT** rejeter le blob, comme un déchiffrement échoué, quand l'identifiant de compression est inconnu, que `B` vaut 0, que la taille ne correspond pas à `B` blocs découpés comme ci-dessus, qu'un bloc ne se déchiffre pas, que `Lc > P - 4`, que `P != Padmé(4 + Lc)`, qu'un octet de rembourrage n'est pas nul, ou que des octets suivent la fin du flux deflate. Les autres identifiants de compression sont réservés.
 
 ```rs
 searchIndexKey = HKDF-SHA-512(
@@ -728,27 +752,28 @@ searchIndexKey = HKDF-SHA-512(
 }
 ```
 
-Les champs optionnels (`m`, `p`) sont omis quand ils n'ont pas de valeur, jamais encodés en `null`. Ordre canonique : `d` < `v` au premier niveau, et `k` < `m` < `n` < `p` < `id` < `mt` dans une entrée. Les parseurs **DOIVENT** rejeter un CBOR non canonique. Une valeur de `v` inconnue **DOIT** provoquer une reconstruction complète, jamais une lecture partielle. Le clair n'est pas compressé dans la version 1 du protocole.
+Les champs optionnels (`m`, `p`) sont omis quand ils n'ont pas de valeur, jamais encodés en `null`. Ordre canonique : `d` < `v` au premier niveau, et `k` < `m` < `n` < `p` < `id` < `mt` dans une entrée. Les parseurs **DOIVENT** rejeter un CBOR non canonique. Une valeur de `v` inconnue **DOIT** provoquer une reconstruction complète, jamais une lecture partielle.
 
 **Périmètre :** uniquement les fichiers et collections de l'utilisateur qui ne sont pas dans la corbeille. Les éléments partagés avec l'utilisateur ne sont pas indexés.
 
 **Écritures :**
 
-- Chaque `PUT` **DOIT** utiliser un nonce aléatoire neuf : `searchIndexKey` est stable tant que `masterKey` ne change pas.
-- `PUT` porte `{ vxsi, builtFrom }`. `builtFrom` est l'horodatage serveur des données de l'utilisateur à partir desquelles l'index a été construit : le client le lit avant de construire, jamais depuis sa propre horloge.
-- `GET` renvoie `{ vxsi, builtFrom, stale }`. `stale` vaut `true` quand les fichiers ou collections de l'utilisateur ont changé après `builtFrom`.
-- Le serveur ne garde un `PUT` que si son `builtFrom` n'est pas plus ancien que celui stocké : un client lent ne peut pas écraser un index récent par une construction plus ancienne.
-- Le client reconstruit et renvoie l'index quand `stale` vaut `true`, quand le déchiffrement échoue, ou quand `v` est inconnu.
+- Chaque `PUT` **DOIT** utiliser un nonce aléatoire neuf pour chaque bloc : `searchIndexKey` est stable tant que `masterKey` ne change pas.
+- **Version des données :** un nombre qui augmente à chaque changement des fichiers ou collections de l'utilisateur (création, renommage, déplacement, mise à la corbeille, restauration, suppression). Il vaut 0 avant le premier. Il peut aussi augmenter sur un changement que l'index ne montre pas : le client reconstruit alors le même résultat, et ne manque jamais un changement.
+- `GET` renvoie `{ vxsi, builtFrom, dataVersion, stale }`. `builtFrom` est la version des données à partir de laquelle l'index stocké a été construit (`null` sans index), `dataVersion` la version actuelle. `stale` vaut `true` sans index ou quand `builtFrom < dataVersion`.
+- `PUT` porte `{ vxsi, builtFrom }`. `builtFrom` est la `dataVersion` que le client a lue **avant** de lister les données à partir desquelles il construit, jamais une plus récente : un changement qui arrive pendant la construction laisse le nouvel index périmé au lieu d'en manquer. Un `builtFrom` au-dessus de la version actuelle est refusé.
+- Le serveur ne garde un `PUT` que si son `builtFrom` n'est pas plus petit que celui stocké : un client lent ne peut pas écraser un index récent par une construction plus ancienne.
+- Le client reconstruit et renvoie l'index quand `stale` vaut `true`, quand le décodage échoue, ou quand `v` est inconnu. La `dataVersion` de ce `GET` est le `builtFrom` de la reconstruction.
 - Un changement de mot de passe ou une récupération laissent `VXSI` valide (`masterKey` ne change pas). Une réinitialisation destructive et une suppression de compte le suppriment.
 
 **Modèle de confiance :** `VXSI` est un cache, jamais une source de vérité.
 
 - Le serveur ne peut ni lire ni forger d'entrées (AEAD, clé dérivée de `masterKey`, AAD lié à `user_id`).
 - Le serveur peut le supprimer ou servir une version plus ancienne. Le client **DOIT** donc vérifier chaque résultat contre les données réelles (l'élément existe encore et son `VXFM` / `VXCM` se déchiffre) avant de l'afficher, et écarter les entrées qui ne passent pas.
-- Le serveur connaît la taille du blob, qui grandit avec le nombre et la longueur des noms, et le moment où il change. Le nombre de fichiers et de collections lui est déjà connu.
+- Le serveur connaît la taille du blob et le moment où il change. Le rembourrage limite la taille à l'ordre de grandeur de l'index, y compris face à quelqu'un qui choisit une partie des noms et regarde la taille changer. Le nombre de fichiers et de collections est déjà connu du serveur.
 - Un serveur qui sert un `VXSI` plus ancien peut rendre la recherche **incomplète** : la vérification de chaque résultat écarte les entrées qui n'existent plus, mais ne peut pas ajouter celles que l'ancien index n'a jamais eues. Le serveur peut déjà masquer des éléments dans les listes, ce n'est donc pas une capacité nouvelle.
 
-`IndexedDB` peut garder une copie locale du même blob ([§9.6.1](#961-clients-web)).
+`IndexedDB` peut garder une copie locale du même blob avec son `builtFrom` ([§9.6.1](#961-clients-web)).
 
 ### 5.14 `VXCC` - Clé de collection encapsulée par la collection parente
 
@@ -2089,7 +2114,7 @@ CREATE UNIQUE INDEX share_file_keys_active
 
 **Accès d'un partage aux collections :** un partage de collection atteint sa collection partagée et chaque collection en dessous dans l'arbre (`collections.parent_id`), quel qu'en soit le créateur. Sortir une collection de l'arbre coupe l'accès, pour elle et tout ce qu'elle contient. Le serveur l'applique à chaque lecture partagée et à la création de sous-collection ([Addenda §21](/fr/CRYPTO_ADDENDUM.md#21-création-de-sous-collection-par-un-éditeur)). Les clés ne donnent que le moyen de lire : les copies du partage pour la collection partagée, puis le `VXCC` de chaque niveau ([§5.14](#514-vxcc---clé-de-collection-encapsulée-par-la-collection-parente)). La lecture d'une collection partagée renvoie les deux, de la plus récente à la plus ancienne (`keys`, `childKeys`), et `GET /api/v1/shares/{shareId}/collections/{collectionId}/key-chain` renvoie toute la chaîne en une lecture : les copies du partage, puis le `VXCC` de chaque niveau jusqu'à la collection.
 
-**Copies d'un partage :** `VXSH` ne porte aucune clé : l'invitation porte les copies de chaque génération (flux d'envoi, étape 8), et chaque génération suivante vient avec l'écriture qui l'ajoute ([§11.1](#111-révocation-de-partage), [§11.4](#114-déplacement-de-fichier-entre-collections), [§6.5.6.1](#6561-commit)). Un partage de collection n'a de copies que pour sa collection partagée : en dessous, les `VXCC` donnent les clés. L'invitation d'un partage de collection est serializable, comme la révocation qui marque la collection ([§11.1](#111-révocation-de-partage)) : celle qui perd contre une rotation concurrente est rejouée une fois, avec une photo neuve, et répond avec les générations attendues. Un partage de fichier est sérialisé par le verrou de son fichier, et ses générations sont lues après lui. La lecture d'un fichier partagé renvoie les copies du partage à `content_key_generation` et à la dernière génération, comme `vxfk` et `latestVxfk` (HTTP 404 s'il en manque une).
+**Copies d'un partage :** `VXSH` ne porte aucune clé : l'invitation porte les copies de chaque génération (flux d'envoi, étape 8), et chaque génération suivante vient avec l'écriture qui l'ajoute ([§11.1](#111-révocation-de-partage), [§11.4](#114-déplacement-de-fichier-entre-collections), [§6.5.6.1](#6561-commit)). Un partage de collection n'a de copies que pour sa collection partagée : en dessous, les `VXCC` donnent les clés. L'invitation d'un partage de collection est serializable, comme la révocation qui marque la collection ([§11.1](#111-révocation-de-partage)) : celle qui perd contre une rotation concurrente est rejouée, deux fois au plus, chaque fois avec une photo neuve, et répond avec les générations attendues. Un partage de fichier est sérialisé par le verrou de son fichier, et ses générations sont lues après lui. La lecture d'un fichier partagé renvoie les copies du partage à `content_key_generation` et à la dernière génération, comme `vxfk` et `latestVxfk` (HTTP 404 s'il en manque une).
 
 **Sous-collections :**
 
@@ -2127,7 +2152,7 @@ Les destinataires restants gardent leur `shareWrapKey` : le destinataire révoqu
    - marque la collection partagée et chaque collection en dessous, corbeille comprise, `key_rotation_pending = TRUE` ;
    - applique les rotations de haut en bas. Chacune **DOIT** être refusée (HTTP 409, avec la génération actuelle) si sa `keyGeneration` n'est pas la génération actuelle plus un ([§5.8](#58-vxck---clé-de-collection-encapsulée)), et (HTTP 409) si ses `shareKeys`, ses `linkKeys` ou son `VXCC` sous la parente ne correspondent pas exactement à son plan, par exemple après l'ajout d'un partage ou d'un lien, ou une rotation de la parente entre-temps : le client relit le plan. Chaque rotation efface l'indicateur de sa collection.
 
-   Rien n'est gardé si l'une d'elles est refusée. La révocation d'un partage de collection est serializable : celle qui perd contre une transaction concurrente est rejouée une fois, avec une photo neuve, et répond avec ce qui a changé (un partage, un lien, une génération).
+   Rien n'est gardé si l'une d'elles est refusée. La révocation d'un partage de collection est serializable : celle qui perd contre une transaction concurrente est rejouée, deux fois au plus, chaque fois avec une photo neuve, et répond avec ce qui a changé (un partage, un lien, une génération).
 
 8. Rien d'autre n'est écrit : les `VXFK` des fichiers restent sous les anciennes générations, et les `VXCC` sous une collection qui a tourné restent sous l'ancienne génération de la parente. Chaque rotation marque les fichiers de sa collection `pending_key_rotation = TRUE` : leur contenu est rechiffré quand le propriétaire le renvoie ([§11.1.1](#1111-rechiffrement-du-contenu-après-révocation)). Le compteur de `generation` du fichier **n'est PAS** incrémenté (il suit les modifications utilisateur, **pas les rotations de clés**).
 
@@ -2144,7 +2169,7 @@ Le serveur le vérifie sous le verrou de la collection, avec un verrou sur sa li
 
 **Rotation d'une collection en attente :** la même rotation que ci-dessus, pour une collection, sans clés de fichier et sans toucher aux `VXCC` en dessous. Elle **DOIT** être refusée (HTTP 409) tant que la parente attend sa propre rotation : le client fait tourner de haut en bas. Elle efface l'indicateur.
 
-- **Propriétaire :** `GET /api/v1/shares/collections/{collection_id}/rotation-plan` (`keyGeneration`, `shares`, `parent`, `links`), puis `POST /api/v1/shares/collections/{collection_id}/rotate` avec `{ keyGeneration, vxck, vxcm, shareKeys, linkKeys, vxcc, parentKeyGeneration }`, `keyGeneration` étant celle du plan plus un, vérifié comme une rotation de la révocation, et rejoué une fois comme elle après avoir perdu contre une transaction concurrente. Le propriétaire peut faire tourner n'importe laquelle de ses collections, en attente ou non.
+- **Propriétaire :** `GET /api/v1/shares/collections/{collection_id}/rotation-plan` (`keyGeneration`, `shares`, `parent`, `links`), puis `POST /api/v1/shares/collections/{collection_id}/rotate` avec `{ keyGeneration, vxck, vxcm, shareKeys, linkKeys, vxcc, parentKeyGeneration }`, `keyGeneration` étant celle du plan plus un, vérifié comme une rotation de la révocation, et rejoué comme elle après avoir perdu contre une transaction concurrente. Le propriétaire peut faire tourner n'importe laquelle de ses collections, en attente ou non.
 - **Éditeur :** `POST /api/v1/shares/{shareId}/collections/{collectionId}/rotate` avec `{ keyGeneration, vxcm, vxcc, parentKeyGeneration }`, `keyGeneration` étant la génération actuelle de la collection plus un, pour une collection sous la collection partagée qui attend sa rotation (HTTP 404 pour la collection partagée elle-même, HTTP 409 pour une collection qui n'attend pas). Il n'y a aucune copie de partage à écrire, ni `VXCK` du propriétaire : le propriétaire ouvre la nouvelle génération par le `VXCC` et **DEVRAIT** ajouter son `VXCK` ([Addenda §21.3](/fr/CRYPTO_ADDENDUM.md#213-accès)). La rotation **DOIT** être refusée (HTTP 409) si la collection a un lien public actif : un éditeur n'a pas de copie de sa clé d'encapsulation, et le lien manquerait la nouvelle clé. Son propriétaire la fait tourner.
 
 **Collections avec un lien après une révocation :** juste après une révocation, d'un partage ou d'un lien public d'une collection, le client du propriétaire **DEVRAIT** faire tourner les collections en attente qui ont un lien public actif, de haut en bas, une requête par collection. Pour une marque qu'il n'a pas posée lui-même, la fin d'un autre lien de la collection par exemple, il le fait à son prochain démarrage. Un éditeur qui écrit dans l'une d'elles entre-temps est refusé (HTTP 409) jusque-là. Un client interrompu reprend à son prochain démarrage. Une collection en attente de rotation ne prend aucun nouveau lien, donc un éditeur ne rencontre jamais un lien créé après la marque.
@@ -2175,7 +2200,7 @@ Le serveur le vérifie sous le verrou de la collection, avec un verrou sur sa li
 
 **Verrous d'un fichier :** chaque écriture qui ajoute une génération de `fileKey` prend le verrou de la collection où se trouve le fichier, puis celui du fichier : une version, une rotation, un déplacement (les deux collections, dans l'ordre trié, [§11.4](#114-déplacement-de-fichier-entre-collections)). Une révocation, un refus, un nouveau partage et un nouveau lien public d'un fichier ne prennent que le verrou du fichier. Ainsi aucune copie n'est écrite pour un partage révoqué ou refusé, aucun partage ni lien n'est ajouté pendant qu'une nouvelle clé est vérifiée contre eux, et ni version ni rotation ne passe contre un fichier qui s'en va.
 
-**Verrous d'un lien de collection :** un nouveau lien public d'une collection prend le verrou de la collection, refuse une collection en attente de rotation, et écrit la ligne de la collection. Une rotation de la collection est serializable : celle qui a attendu le verrou derrière le lien lit une photo sans lui, et échoue sur sa propre mise à jour de cette ligne au lieu de laisser le lien sans la nouvelle clé. Rejouée une fois, elle lit le lien et est refusée (HTTP 409, avec les liens attendus). Le client la renvoie avec le lien.
+**Verrous d'un lien de collection :** un nouveau lien public d'une collection prend le verrou de la collection, refuse une collection en attente de rotation, et écrit la ligne de la collection. Une rotation de la collection est serializable : celle qui a attendu le verrou derrière le lien lit une photo sans lui, et échoue sur sa propre mise à jour de cette ligne au lieu de laisser le lien sans la nouvelle clé. Rejouée, elle lit le lien et est refusée (HTTP 409, avec les liens attendus). Le client la renvoie avec le lien.
 
 **Garanties et limitations :**
 
@@ -2487,7 +2512,7 @@ Aucun matériel de clés n'est partagé entre le fichier original et la copie en
 
 Le serveur **DOIT** :
 
-- Retourner `HTTP 409 Conflict` lorsqu'un client téléverse une génération ≤ `files.max_generation`, ou lorsque l'`expected_generation` envoyé ne correspond plus à `files.generation`, avec les générations actuelles, `generation` et `maxGeneration` : le client réessaie au-dessus de `maxGeneration`, à partir du contenu de `generation`. La création tus répond avec `maxGeneration` seulement, tout ce qu'il lui faut avant l'envoi.
+- Retourner `HTTP 409 Conflict` lorsqu'un client téléverse une génération <= `files.max_generation`, ou lorsque l'`expected_generation` envoyé ne correspond plus à `files.generation`, avec les générations actuelles, `generation` et `maxGeneration` : le client réessaie au-dessus de `maxGeneration`, à partir du contenu de `generation`. La création tus répond avec `maxGeneration` seulement, tout ce qu'il lui faut avant l'envoi.
 - **Ne jamais** accepter silencieusement une génération **hors ordre**. L'invariant monotone du [§6.3](#63-compteur-de-génération-de-fichier-mutabilité) est absolu.
 - Permettre au client de créer un nouveau fichier dans la même collection sans indicateur de conflit particulier. Une copie en conflit n'est qu'un nouveau fichier du point de vue du serveur.
 
@@ -2691,7 +2716,7 @@ Catégories de vecteurs :
    - `VXCK` copie du propriétaire - `user_id ‖ collection_id ‖ key_generation` (36 octets)
    - `VXCK` copie d'un partage - `share_id ‖ collection_id ‖ key_generation` (36 octets)
    - `VXCC` - `parent_id ‖ collection_id ‖ parent_key_generation` (36 octets)
-   - `VXSI` - en-tête ‖ `user_id` (22 octets)
+   - `VXSI` - en-tête ‖ `user_id` ‖ indice du bloc (27 octets)
    - `VXFK` copie du propriétaire - `collection_id ‖ file_id ‖ key_generation` (36 octets)
    - `VXFK` copie d'un partage - `share_id ‖ file_id ‖ key_generation` (36 octets)
    - `VXSW` - `share_id ‖ user_id ‖ role` (33 octets)
@@ -3085,6 +3110,7 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 
 ## Historique des modifications
 
+- **36 :** `VXSI` redéfini avant sa première utilisation (§5.13) : compressé en deflate-raw, rembourré avec Padmé et découpé en blocs de 4 Mio, chacun avec son propre nonce. La péremption est indiquée par une version des données au lieu d'un horodatage : `GET` renvoie `dataVersion`, le `builtFrom` du prochain index. Une écriture de partage serializable qui perd contre une transaction concurrente est rejouée deux fois au plus (§11, §11.1).
 - **35 :** un téléchargement d'un lien public compte une fois (§5.11) : un téléchargement refusé avant de commencer est décompté, une coupure ou une annulation garde son décompte, et ses reprises n'en prennent aucun.
 - **34 :** un rembobinage refusé donne le décalage valide le plus ancien dans `params.earliestValidOffset`, et un décalage de rembobinage est aligné sur une part de stockage (§6.5.7, §6.5.7.1).
 - **33 :** la recherche d'envoi prend la longueur chiffrée, répond toujours avec l'envoi trouvé ou `null`, et donne la taille de part de stockage de l'envoi (§6.5.6). La taille de part grandit avec la longueur de l'envoi : le client utilise celle que donne la recherche, jamais une constante (§6.5.7). Une version est refusée quand le fichier n'est pas dans la collection que nomme l'envoi, déplacé avant la requête ou pendant l'attente du verrou, et la génération de la clé de collection est lue une fois le verrou tenu (§6.5.6.1).
@@ -3111,6 +3137,7 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 [xwing_draft]: https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/
 [pqpake_draft]: https://datatracker.ietf.org/doc/draft-vos-cfrg-pqpake/
 [cbor_rfc]: https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2.1
+[deflate_rfc]: https://www.rfc-editor.org/rfc/rfc1951
 [tus_protocol]: https://tus.io/protocols/resumable-upload/1-0-x
 [//]: # "CONSTANTS | not substitutable, documentation only"
 [//]: # "SEGMENT_SIZE = 1048576"

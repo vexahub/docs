@@ -1,6 +1,6 @@
 # VexaHub - Cryptography Specification
 
-> **Document version:** 35
+> **Document version:** 36
 >
 > **Protocol version:** 1
 >
@@ -696,15 +696,39 @@ Offset  Size  Field
 0       4     Magic "VXSI" (0x56 0x58 0x53 0x49)
 4       1     Format version (0x01)
 5       1     Algorithm ID (0x01)
-6       24    Nonce (random, fresh on every write)
-30      N+16  Ciphertext (canonical CBOR) + tag
+6       1     Compression ID (0x01 = deflate-raw)
+7       2     Block count B (uint16 big-endian, at least 1)
+9       ...   B blocks: nonce (24, random) ‖ ciphertext ‖ tag (16)
 ------
-Minimum: 46 bytes. Maximum accepted by the server: 50 MiB.
+Size: 9 + 40 x B + P bytes, P being the padded plaintext length below.
 ```
 
+**Encoding**, in this order:
+
+1. The documents as canonical CBOR (below).
+2. Compressed with deflate-raw ([RFC 1951][deflate_rfc], no zlib or gzip wrapper): `C`, of length `Lc`.
+3. Framed and padded: `uint32_be(Lc) ‖ C ‖ zero bytes`, up to `P = Padmé(4 + Lc)` bytes.
+4. Cut into blocks of 4 MiB (4 194 304 bytes) of plaintext: every block holds exactly 4 MiB but the last, which holds the rest (at least 1 byte). `B = ceil(P / 4 MiB)`.
+5. Each block encrypted with XChaCha20-Poly1305 under `searchIndexKey`, with its own random nonce.
+
 ```rs
-AAD = header (6 bytes) ‖ user_id (16 bytes, raw UUID) // 22 bytes
+AAD(i) = header (9 bytes) ‖ user_id (16 bytes, raw UUID) ‖ uint16_be(i) // 27 bytes, i = block index from 0
 ```
+
+The block count is in the header and each block index in its AAD: a block cut off, repeated or moved fails to decrypt.
+
+```rs
+Padmé(N), N >= 2:
+    E = floor(log2(N))
+    S = floor(log2(E)) + 1
+    Z = E - S
+    Padmé(N) = N                      if Z <= 0
+    Padmé(N) = ceil(N / 2^Z) x 2^Z    otherwise
+```
+
+Padmé rounds the length up to a multiple of `2^Z`: at most about 12 % more bytes, and the size tells the order of magnitude of the index, not its exact length.
+
+**Decoding:** a reader **MUST** reject the blob, as a failed decryption, when the Compression ID is unknown, `B` is 0, the size does not match `B` blocks cut as above, a block fails to decrypt, `Lc > P - 4`, `P != Padmé(4 + Lc)`, a padding byte is not zero, or bytes follow the end of the deflate stream. Other Compression IDs are reserved.
 
 ```rs
 searchIndexKey = HKDF-SHA-512(
@@ -733,27 +757,28 @@ searchIndexKey = HKDF-SHA-512(
 }
 ```
 
-Optional fields (`m`, `p`) are omitted when they have no value, never encoded as `null`. Canonical order: `d` < `v` at the top level, and `k` < `m` < `n` < `p` < `id` < `mt` in an entry. Parsers **MUST** reject non-canonical CBOR. An unknown `v` **MUST** cause a full rebuild, never a partial read. The plaintext is not compressed in protocol version 1.
+Optional fields (`m`, `p`) are omitted when they have no value, never encoded as `null`. Canonical order: `d` < `v` at the top level, and `k` < `m` < `n` < `p` < `id` < `mt` in an entry. Parsers **MUST** reject non-canonical CBOR. An unknown `v` **MUST** cause a full rebuild, never a partial read.
 
 **Scope:** only the user's own files and collections that are not in the trash. Items shared with the user are not indexed.
 
 **Writes:**
 
-- Every `PUT` **MUST** use a fresh random nonce: `searchIndexKey` is stable for the lifetime of `masterKey`.
-- `PUT` carries `{ vxsi, builtFrom }`. `builtFrom` is the server timestamp of the user's data the index was built from: the client reads it before building, never from its own clock.
-- `GET` returns `{ vxsi, builtFrom, stale }`. `stale` is `true` when the user's files or collections changed after `builtFrom`.
-- The server keeps a `PUT` only if its `builtFrom` is not older than the stored one, so a slow client cannot overwrite a newer index with an older build.
-- The client rebuilds and uploads the index when `stale` is `true`, when decryption fails, or when `v` is unknown.
+- Every `PUT` **MUST** use a fresh random nonce for each block: `searchIndexKey` is stable for the lifetime of `masterKey`.
+- **Data version:** a number that grows with every change of the user's files or collections (creation, rename, move, trash, restore, deletion). It is 0 before the first one. It may also grow on a change the index does not show: the client then rebuilds to the same result, and never misses a change.
+- `GET` returns `{ vxsi, builtFrom, dataVersion, stale }`. `builtFrom` is the data version the stored index was built from (`null` without an index), `dataVersion` the current one. `stale` is `true` without an index or when `builtFrom < dataVersion`.
+- `PUT` carries `{ vxsi, builtFrom }`. `builtFrom` is the `dataVersion` the client read **before** listing the data it builds from, never a later one: a change that lands during the build leaves the new index stale instead of missing from it. A `builtFrom` above the current data version is refused.
+- The server keeps a `PUT` only if its `builtFrom` is not lower than the stored one, so a slow client cannot overwrite a newer index with an older build.
+- The client rebuilds and uploads the index when `stale` is `true`, when decoding fails, or when `v` is unknown. The `dataVersion` of that `GET` is the `builtFrom` of the rebuild.
 - A password change or a recovery leaves `VXSI` valid (`masterKey` does not change). A destructive reset and an account deletion delete it.
 
 **Trust model:** `VXSI` is a cache, never a source of truth.
 
 - The server cannot read or forge entries (AEAD, key derived from `masterKey`, AAD bound to `user_id`).
 - The server can delete it or serve an older version. The client **MUST** therefore check every hit against live data (the item still exists and its `VXFM` / `VXCM` decrypts) before showing it, and drop entries that do not.
-- The server learns the blob size, which grows with the number and length of names, and when it changes. The number of files and collections is already known to it.
+- The server learns the blob size and when it changes. Padding limits the size to the order of magnitude of the index, also against someone who chooses some of the names and watches the size change. The number of files and collections is already known to the server.
 - A server serving an older `VXSI` can make search **incomplete**: checking each hit removes entries that no longer exist, but cannot add ones the old index never had. The server can already hide items from listings, so this adds no new capability.
 
-`IndexedDB` may keep a local copy of the same blob ([§9.6.1](#961-web-clients)).
+`IndexedDB` may keep a local copy of the same blob with its `builtFrom` ([§9.6.1](#961-web-clients)).
 
 ### 5.14 `VXCC` - Child-wrapped Collection Key
 
@@ -2198,7 +2223,7 @@ CREATE UNIQUE INDEX share_file_keys_active
 
 **Collection access of a share:** a collection share reaches its shared collection and every collection below it in the tree (`collections.parent_id`), whoever created them. Moving a collection out of the tree cuts the access, for it and everything below. The server enforces it on every shared read and on sub-collection creation ([Addendum §21](CRYPTO_ADDENDUM.md#21-sub-collection-creation-by-an-editor)). The keys only give the means to read: the share copies of the shared collection, then the `VXCC` of each level ([§5.14](#514-vxcc---child-wrapped-collection-key)). A shared collection read returns both, latest first (`keys`, `childKeys`), and `GET /api/v1/shares/{shareId}/collections/{collectionId}/key-chain` returns the whole chain in one read: the share copies, then the `VXCC` of each level down to the collection.
 
-**Share copies:** `VXSH` carries no key: the invitation carries the copies of every generation (send flow, step 8), and each later generation comes with the write that adds it ([§11.1](#111-share-revocation), [§11.4](#114-file-move-between-collections), [§6.5.6.1](#6561-commit)). A collection share holds copies of its shared collection only: below it, the `VXCC` give the keys. The invitation of a collection share is serializable, like the revocation that marks the collection ([§11.1](#111-share-revocation)): one that loses to a concurrent rotation runs once more, with a fresh snapshot, and answers with the expected generations. A file share is serialized by the lock of its file, and its generations are read after it. A shared file read returns the share copies at `content_key_generation` and at the latest generation, as `vxfk` and `latestVxfk` (HTTP 404 if one is missing).
+**Share copies:** `VXSH` carries no key: the invitation carries the copies of every generation (send flow, step 8), and each later generation comes with the write that adds it ([§11.1](#111-share-revocation), [§11.4](#114-file-move-between-collections), [§6.5.6.1](#6561-commit)). A collection share holds copies of its shared collection only: below it, the `VXCC` give the keys. The invitation of a collection share is serializable, like the revocation that marks the collection ([§11.1](#111-share-revocation)): one that loses to a concurrent rotation runs again, at most twice, each time with a fresh snapshot, and answers with the expected generations. A file share is serialized by the lock of its file, and its generations are read after it. A shared file read returns the share copies at `content_key_generation` and at the latest generation, as `vxfk` and `latestVxfk` (HTTP 404 if one is missing).
 
 **Sub-collections:**
 
@@ -2236,7 +2261,7 @@ The remaining recipients keep their `shareWrapKey`: the revoked recipient never 
    - marks the shared collection and every collection below it, trash included, `key_rotation_pending = TRUE`;
    - applies the rotations top-down. Each one **MUST** be refused (HTTP 409, with the current generation) unless its `keyGeneration` is the current generation plus one ([§5.8](#58-vxck---wrapped-collection-key)), and (HTTP 409) if its `shareKeys`, its `linkKeys` or its `VXCC` under the parent is not exactly its plan, for example after a share or a link was added or the parent key rotated meanwhile: the client reads the plan again. Each rotation clears the flag of its collection.
 
-   Nothing is kept if one of them is refused. The revocation of a collection share is serializable: one that loses to a concurrent transaction runs once more, with a fresh snapshot, and answers with what changed (a share, a link, a generation).
+   Nothing is kept if one of them is refused. The revocation of a collection share is serializable: one that loses to a concurrent transaction runs again, at most twice, each time with a fresh snapshot, and answers with what changed (a share, a link, a generation).
 
 8. Nothing else is written: the `VXFK` of the files stay under the older generations, and the `VXCC` below a rotated collection stay under the older parent generation. Each rotation marks the files of its collection `pending_key_rotation = TRUE`: their content is re-encrypted when the owner uploads it again ([§11.1.1](#1111-content-re-encryption-after-revocation)). The file `generation` counter is **NOT** incremented (it tracks user modifications, **not key rotations**).
 
@@ -2253,7 +2278,7 @@ The server checks it under the lock of the collection, with a lock on its row, s
 
 **Rotation of a waiting collection:** the same rotation as above, for one collection, without file keys and without touching the `VXCC` below it. It **MUST** be refused (HTTP 409) while the parent waits for its own rotation: the client rotates top-down. It clears the flag.
 
-- **Owner:** `GET /api/v1/shares/collections/{collection_id}/rotation-plan` (`keyGeneration`, `shares`, `parent`, `links`), then `POST /api/v1/shares/collections/{collection_id}/rotate` with `{ keyGeneration, vxck, vxcm, shareKeys, linkKeys, vxcc, parentKeyGeneration }`, `keyGeneration` being the one of the plan plus one, checked like a rotation of the revocation, and run once more like it after losing to a concurrent transaction. The owner can rotate any of its collections, waiting or not.
+- **Owner:** `GET /api/v1/shares/collections/{collection_id}/rotation-plan` (`keyGeneration`, `shares`, `parent`, `links`), then `POST /api/v1/shares/collections/{collection_id}/rotate` with `{ keyGeneration, vxck, vxcm, shareKeys, linkKeys, vxcc, parentKeyGeneration }`, `keyGeneration` being the one of the plan plus one, checked like a rotation of the revocation, and run again like it after losing to a concurrent transaction. The owner can rotate any of its collections, waiting or not.
 - **Editor:** `POST /api/v1/shares/{shareId}/collections/{collectionId}/rotate` with `{ keyGeneration, vxcm, vxcc, parentKeyGeneration }`, `keyGeneration` being the current generation of the collection plus one, for a collection below the shared one that waits for its rotation (HTTP 404 for the shared collection itself, HTTP 409 for a collection that does not wait). There is no share copy to write, and no owner `VXCK`: the owner opens the new generation through the `VXCC` and **SHOULD** add its `VXCK` ([Addendum §21.3](CRYPTO_ADDENDUM.md#213-access)). The rotation **MUST** be refused (HTTP 409) if the collection has an active public link: an editor has no copy of its wrap key, and the link would miss the new key. Its owner rotates it.
 
 **Collections with a link after a revocation:** right after a revocation, of a share or of a public link of a collection, the owner's client **SHOULD** rotate the waiting collections that have an active public link, top-down, one request each. For a mark it did not make itself, the end of another link of the collection for example, it does so on its next start. An editor writing in one of them meanwhile is refused (HTTP 409) until then. A client interrupted resumes on its next start. A collection waiting for its rotation takes no new link, so an editor never meets a link created after the mark.
@@ -2284,7 +2309,7 @@ The server checks it under the lock of the collection, with a lock on its row, s
 
 **Locks of a file:** every write that adds a generation of a `fileKey` takes the lock of the collection the file is in, then the lock of the file: a version, a rotation, a move (both collections, in sorted order, [§11.4](#114-file-move-between-collections)). A revocation, a refusal, a new share and a new public link of a file take the lock of the file only. So a copy is never written for a revoked or refused share, a share or a link is never added while a new key is checked against them, and a version or a rotation never runs against a file moving away.
 
-**Locks of a collection link:** a new public link of a collection takes the lock of the collection, refuses a collection waiting for its rotation, and writes the collection row. A rotation of the collection is serializable: one that waited for the lock behind the link reads a snapshot without it, and fails on its own update of that row instead of leaving the link without the new key. Run once more, it reads the link and is refused (HTTP 409, with the expected links). The client sends it again with the link.
+**Locks of a collection link:** a new public link of a collection takes the lock of the collection, refuses a collection waiting for its rotation, and writes the collection row. A rotation of the collection is serializable: one that waited for the lock behind the link reads a snapshot without it, and fails on its own update of that row instead of leaving the link without the new key. Run again, it reads the link and is refused (HTTP 409, with the expected links). The client sends it again with the link.
 
 **Guarantees and limitations:**
 
@@ -2595,7 +2620,7 @@ No key material is shared between the original file and the conflicted copy. The
 
 The server **MUST**:
 
-- Return `HTTP 409 Conflict` when a client uploads a generation ≤ `files.max_generation`, or when the `expected_generation` it sent no longer matches `files.generation`, with the current generations, `generation` and `maxGeneration`: the client retries above `maxGeneration`, from the content of `generation`. The tus creation answers with `maxGeneration` only, all it needs before the upload.
+- Return `HTTP 409 Conflict` when a client uploads a generation <= `files.max_generation`, or when the `expected_generation` it sent no longer matches `files.generation`, with the current generations, `generation` and `maxGeneration`: the client retries above `maxGeneration`, from the content of `generation`. The tus creation answers with `maxGeneration` only, all it needs before the upload.
 - **Never** silently accept an **out-of-order** generation. The monotonic invariant from [§6.3](#63-file-generation-counter-mutability) is absolute.
 - Allow the client to create a new file in the same collection without any special conflict flag. A conflicted copy is just a new file from the server's perspective.
 
@@ -2814,7 +2839,7 @@ Vector categories:
    - `VXCK` owner copy - `user_id ‖ collection_id ‖ key_generation` (36 bytes)
    - `VXCK` share copy - `share_id ‖ collection_id ‖ key_generation` (36 bytes)
    - `VXCC` - `parent_id ‖ collection_id ‖ parent_key_generation` (36 bytes)
-   - `VXSI` - header ‖ `user_id` (22 bytes)
+   - `VXSI` - header ‖ `user_id` ‖ block index (27 bytes)
    - `VXFK` owner copy - `collection_id ‖ file_id ‖ key_generation` (36 bytes)
    - `VXFK` share copy - `share_id ‖ file_id ‖ key_generation` (36 bytes)
    - `VXSW` - `share_id ‖ user_id ‖ role` (33 bytes)
@@ -3253,6 +3278,7 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 
 ## Changelog
 
+- **36:** `VXSI` redefined before its first use (§5.13): compressed with deflate-raw, padded with Padmé and cut into blocks of 4 MiB, each with its own nonce. Staleness is told by a data version instead of a timestamp: `GET` returns `dataVersion`, the `builtFrom` of the next index. A serializable share write that loses to a concurrent transaction runs again at most twice (§11, §11.1).
 - **35:** a download of a public link counts once (§5.11): a download refused before it starts gives its count back, a cut or a cancel keeps it, and its resumes take none.
 - **34:** a refused rewind gives the earliest valid offset in `params.earliestValidOffset`, and a rewind offset is storage-part-aligned (§6.5.7, §6.5.7.1).
 - **33:** the upload lookup takes the ciphertext length, always answers with the upload found or `null`, and gives the storage part size of the upload (§6.5.6). The storage part size grows with the length of the upload: the client uses the one the lookup gives, never a constant (§6.5.7). A version is refused when the file is not in the collection the upload names, moved before the request or during the wait for the lock, and the collection key generation is read once the lock is held (§6.5.6.1).
@@ -3279,6 +3305,7 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 [xwing_draft]: https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/
 [pqpake_draft]: https://datatracker.ietf.org/doc/draft-vos-cfrg-pqpake/
 [cbor_rfc]: https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2.1
+[deflate_rfc]: https://www.rfc-editor.org/rfc/rfc1951
 [tus_protocol]: https://tus.io/protocols/resumable-upload/1-0-x
 [//]: # "CONSTANTS | not substitutable, documentation only"
 [//]: # "SEGMENT_SIZE = 1048576"
