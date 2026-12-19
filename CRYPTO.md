@@ -1,6 +1,6 @@
 # VexaHub - Cryptography Specification
 
-> **Document version:** 38
+> **Document version:** 39
 >
 > **Protocol version:** 1
 >
@@ -1015,7 +1015,7 @@ The server always answers **200 OK** with:
 
 - **`{ "kind": "incomplete", "uploadId": "...", "tusId": "...", "fileId": "...", "vxfk": "...", "uploadOffset": <int>, "generation": <int>, "expiresAt": "..." }`**:
 
-  An incomplete upload exists for this user with this `content_id` in this collection. `fileId` and `vxfk` are present when the upload has them (a version names its file, a new file or a stale file carries its `VXFK`). The client SHOULD send a tus `HEAD` to the upload URL (`/api/v1/cloud/{tusId}`) to confirm the offset, then resume with `PATCH` requests.
+  An incomplete upload exists for this user with this `content_id` in this collection. `fileId` is always present: a resume encrypts its next segments under it, a new file included. `vxfk` is present when the upload carries one (a new file or a stale file). The client SHOULD send a tus `HEAD` to the upload URL (`/api/v1/cloud/{tusId}`) to confirm the offset, then resume with `PATCH` requests.
 
 - **`{ "kind": "committed", "fileId": "...", "generation": <int> }`**:
 
@@ -1228,7 +1228,7 @@ CREATE TABLE tus_uploads (
     tus_id        TEXT NOT NULL UNIQUE,       -- tus upload id, used in /api/v1/cloud/{tusId}
     crypto_version SMALLINT NOT NULL DEFAULT 1,
     user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    file_id       UUID,                       -- set at creation, the file it commits to
+    file_id       UUID NOT NULL,              -- set at creation, the file it commits to
     collection_id UUID NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     content_id    BYTEA NOT NULL,             -- 32 bytes BLAKE3_keyed
     reencrypt_content_id BYTEA,               -- §11.1.1: content_id of the content re-encrypted
@@ -1251,7 +1251,7 @@ CREATE UNIQUE INDEX tus_uploads_user_content_active
 -- Prevents two concurrent uploads for the same logical file
 CREATE UNIQUE INDEX tus_uploads_user_file_active
     ON tus_uploads (user_id, file_id)
-    WHERE completed_at IS NULL AND file_id IS NOT NULL;
+    WHERE completed_at IS NULL;
 
 CREATE INDEX tus_uploads_expires_active
     ON tus_uploads (expires_at)
@@ -3295,6 +3295,7 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 
 ## Changelog
 
+- **39:** `tus_uploads.file_id` is never `NULL`, and the index of the active upload of a file no longer filters on it (§6.5.10). The lookup of an incomplete upload always gives its `fileId`, under which a resume encrypts its next segments, a new file included (§6.5.6).
 - **38:** every upload names its file at creation, `file_id`, refused without it, a conflicted copy included (§6.5.5, §11.5.2). A commit takes its upload only while it is still incomplete, and whoever removes an incomplete upload removes its objects only if it removed the upload itself (§6.5.6.1, §6.5.11). Trashing a file cancels the uploads of its new versions, and a restore and a permanent deletion of the same item never overlap (§19.1, §19.2). The root collection of the account is never trashed, moved or deleted (§19.2). The shares of a suspended sender are out of reach until the suspension is lifted, without being revoked (§11).
 
 - **37:** a collection link reaches every collection below its collection, not in the trash, through the `VXCC` wrapped under a generation it opens on the parent, with the routes to list them, their files and download them (§5.11). A download limit is for a file link: a collection link takes none (§5.11). A share lists the collections right below one it reaches, with their `VXCC` (§11).

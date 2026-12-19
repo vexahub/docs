@@ -1,6 +1,6 @@
 # VexaHub - Spécification cryptographique
 
-> **Version du document :** 38
+> **Version du document :** 39
 >
 > **Version du protocole :** 1
 >
@@ -1010,7 +1010,7 @@ Le serveur répond toujours **200 OK** avec :
 
 - **`{ "kind": "incomplete", "uploadId": "...", "tusId": "...", "fileId": "...", "vxfk": "...", "uploadOffset": <int>, "generation": <int>, "expiresAt": "..." }`** :
 
-  Un envoi incomplet existe pour cet utilisateur avec ce `content_id` dans cette collection. `fileId` et `vxfk` sont présents quand l'envoi les a (une version nomme son fichier, un nouveau fichier ou un fichier périmé porte son `VXFK`). Le client DEVRAIT envoyer un tus `HEAD` vers `/api/v1/cloud/{tusId}` pour confirmer le décalage, puis reprendre avec des requêtes `PATCH`.
+  Un envoi incomplet existe pour cet utilisateur avec ce `content_id` dans cette collection. `fileId` est toujours présent : une reprise chiffre ses segments suivants sous lui, nouveau fichier compris. `vxfk` est présent quand l'envoi en porte un (un nouveau fichier ou un fichier périmé). Le client DEVRAIT envoyer un tus `HEAD` vers `/api/v1/cloud/{tusId}` pour confirmer le décalage, puis reprendre avec des requêtes `PATCH`.
 
 - **`{ "kind": "committed", "fileId": "...", "generation": <int> }`** :
 
@@ -1223,7 +1223,7 @@ CREATE TABLE tus_uploads (
     tus_id        TEXT NOT NULL UNIQUE,       -- id d'envoi tus, utilisé dans /api/v1/cloud/{tusId}
     crypto_version SMALLINT NOT NULL DEFAULT 1,
     user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    file_id       UUID,                       -- fixé à la création, le fichier visé
+    file_id       UUID NOT NULL,              -- fixé à la création, le fichier visé
     collection_id UUID NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     content_id    BYTEA NOT NULL,             -- 32 octets BLAKE3_keyed
     reencrypt_content_id BYTEA,               -- §11.1.1 : content_id du contenu rechiffré
@@ -1246,7 +1246,7 @@ CREATE UNIQUE INDEX tus_uploads_user_content_active
 -- Empêche deux envois concurrents pour le même fichier logique
 CREATE UNIQUE INDEX tus_uploads_user_file_active
     ON tus_uploads (user_id, file_id)
-    WHERE completed_at IS NULL AND file_id IS NOT NULL;
+    WHERE completed_at IS NULL;
 
 CREATE INDEX tus_uploads_expires_active
     ON tus_uploads (expires_at)
@@ -3128,6 +3128,7 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 
 ## Historique des modifications
 
+- **39 :** `tus_uploads.file_id` n'est jamais `NULL`, et l'index de l'envoi actif d'un fichier ne filtre plus sur lui (§6.5.10). La recherche d'un envoi incomplet donne toujours son `fileId`, sous lequel une reprise chiffre ses segments suivants, nouveau fichier compris (§6.5.6).
 - **38 :** chaque envoi nomme son fichier à la création, `file_id`, refusé sans lui, copie en conflit comprise (§6.5.5, §11.5.2). Un commit ne prend son envoi que tant qu'il est encore incomplet, et qui supprime un envoi incomplet ne supprime ses objets que s'il a lui-même supprimé l'envoi (§6.5.6.1, §6.5.11). Mettre un fichier à la corbeille annule les envois de ses nouvelles versions, et une restauration et une suppression définitive du même élément ne se chevauchent jamais (§19.1, §19.2). La collection racine du compte n'est jamais mise à la corbeille, déplacée ou supprimée (§19.2). Les partages d'un expéditeur suspendu sont hors d'atteinte jusqu'à la levée de la suspension, sans être révoqués (§11).
 
 - **37 :** un lien de collection atteint chaque collection sous sa collection, hors corbeille, par les `VXCC` encapsulés sous une génération qu'il ouvre sur le parent, avec les routes pour les lister, lister leurs fichiers et les télécharger (§5.11). Une limite de téléchargements est pour un lien de fichier : un lien de collection n'en prend pas (§5.11). Un partage liste les collections juste sous une collection qu'il atteint, avec leurs `VXCC` (§11).
