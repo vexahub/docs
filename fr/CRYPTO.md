@@ -1,6 +1,6 @@
 # VexaHub - Spécification cryptographique
 
-> **Version du document :** 37
+> **Version du document :** 38
 >
 > **Version du protocole :** 1
 >
@@ -980,6 +980,8 @@ ciphertext_length = full_segments x SEGMENT_CIPHERTEXT_SIZE_FULL + last_segment_
 
 La taille du **texte clair** n'est **jamais** envoyée au **serveur**. Le **serveur** ne connaît **que** la taille du texte chiffré via `Upload-Length`.
 
+**Identifiant de fichier :** chaque envoi nomme son fichier à la création, `file_id` dans les métadonnées tus (`fileId` pour un envoi direct) : le fichier dont il est une version, ou pour un nouveau fichier l'UUID v7 que génère le client, déjà lié dans l'AAD de chaque segment ([§5.3](#53-vxfc---segment-de-contenu-de-fichier)). Le serveur **DOIT** refuser une création sans lui (HTTP 400).
+
 ### 6.5.6 Flux de recherche d'envoi
 
 Avant de **créer** un nouvel envoi tus, le **client** interroge le **serveur** pour détecter un **envoi reprenable** ou un fichier **existant** validé, et connaître la taille de part de stockage de l'envoi ([§6.5.7](#657-alignement-de-reprise)) :
@@ -1060,7 +1062,7 @@ Le endpoint de commit effectue les opérations suivantes de manière atomique au
 3. **Nouveau fichier :** crée la ligne `files`, incluant `vxfm`, avec `content_key_generation = 0`, et la ligne `file_keys` avec `vxfk`, `key_generation = 0` et `collection_key_generation` posée à la dernière génération de clé de collection.
 4. **Nouvelle version :** conserve la génération précédente comme version ([§19.5](#195-versions-de-fichiers)), puis met à jour la ligne `files` (incrémentation de génération, `vxfm`), pose `content_key_generation` à la dernière `key_generation` de `file_keys`, et `pending_key_rotation` et `key_rotation_pending` à `FALSE`. Pour un fichier périmé, la ligne `file_keys` avec le nouveau `vxfk` vient d'abord, à la `key_generation` suivante et avec la dernière `collection_key_generation`, avec les lignes `share_file_keys` de `shareKeys` et les lignes `public_link_keys` de `linkKeys` à la même génération, et le contenu est sous elle. Sinon aucune ligne `file_keys` n'est créée.
 5. **Rechiffrement :** comme une nouvelle version avec une clé neuve, sauf que la génération précédente n'est pas conservée : son objet est supprimé après le commit ([§11.1.1](#1111-rechiffrement-du-contenu-après-révocation)).
-6. Marque la ligne `tus_uploads` comme terminée.
+6. Marque la ligne `tus_uploads` comme terminée, seulement si l'envoi est encore incomplet. Un envoi abandonné ou expiré avant la fin du commit est refusé (HTTP 404), et le commit ne laisse rien derrière lui.
 
 **Invariant :** `files.vxfm` et le contenu courant sont toujours chiffrés sous la `fileKey` à `files.content_key_generation`. Les routes de fichier renvoient deux clés : `vxfk`, le `VXFK` à `content_key_generation`, pour lire le contenu et `files.vxfm`, et `latestVxfk`, le `VXFK` à la dernière `key_generation`, pour chiffrer une nouvelle version. Elles ne diffèrent qu'après une rotation de clé ([§11.1](#111-révocation-de-partage)).
 
@@ -1068,7 +1070,7 @@ Le paramètre de route est l'id d'envoi tus (`tusId`), et non l'id de la ligne `
 
 Pour un **nouveau fichier**, le client **DOIT** générer `fileKey` via CSPRNG, dériver `fileKeyWrapKey` depuis la `collectionKey` parente, envelopper `fileKey` dans le blob `VXFK`, dériver `fileMetadataKey` depuis `fileKey`, et chiffrer les métadonnées du fichier dans le blob `VXFM` **avant** d'appeler le commit. Pour une **nouvelle version**, le client désencapsule `latestVxfk`, chiffre le contenu et le `VXFM` sous cette `fileKey`, et n'envoie pas de `vxfk`. Pour un fichier périmé, il génère à la place une nouvelle `fileKey`, l'encapsule sous la dernière `collectionKey`, sous la clé de chaque partage de fichier et sous la clé de chaque lien public, et chiffre le contenu et le `VXFM` sous elle. Le serveur valide le format des blobs ([§5](#5-formats-de-blob-binaires)) mais ne peut pas vérifier l'exactitude cryptographique (zero-knowledge).
 
-Si l'upload cible un fichier existant (`file_id` défini dans les métadonnées tus ou dans celles de l'envoi direct), le serveur applique :
+Si l'upload cible un fichier existant (son `file_id` nomme un fichier de l'utilisateur), le serveur applique :
 
 - **Génération monotone :** `generation` **DOIT** être supérieure à `files.max_generation`, à la création de l'envoi puis au commit. Le commit pose `generation` et `max_generation` à la nouvelle valeur dans la même transaction ([§6.3](#63-compteur-de-génération-de-fichier-mutabilité)).
 - **Concurrence optimiste :** quand le client envoie la génération sur laquelle se base sa modification (`expected_generation` dans les métadonnées tus, `expectedGeneration` dans celles de l'envoi direct), le serveur **DOIT** la comparer à `files.generation` dans la transaction du commit et rejeter avec HTTP 409 en cas d'écart ([§11.5.2](#1152-flux-de-résolution)).
@@ -1221,7 +1223,7 @@ CREATE TABLE tus_uploads (
     tus_id        TEXT NOT NULL UNIQUE,       -- id d'envoi tus, utilisé dans /api/v1/cloud/{tusId}
     crypto_version SMALLINT NOT NULL DEFAULT 1,
     user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    file_id       UUID,                       -- NULL jusqu'au commit
+    file_id       UUID,                       -- fixé à la création, le fichier visé
     collection_id UUID NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     content_id    BYTEA NOT NULL,             -- 32 octets BLAKE3_keyed
     reencrypt_content_id BYTEA,               -- §11.1.1 : content_id du contenu rechiffré
@@ -1268,6 +1270,8 @@ Sémantique de `expected_current_generation` :
 ### 6.5.11 Collecte des ordures des envois abandonnés
 
 Un job planifié **DOIT** périodiquement (recommandé : toutes les heures) supprimer les lignes de `tus_uploads` où `completed_at IS NULL AND expires_at < now()`, et **DOIT** supprimer l'objet correspondant à `storage_path` du stockage. Le TTL par défaut pour un envoi incomplet est de **7 jours** à partir de `created_at`, renouvelé à 7 jours à chaque `PATCH` réussi. Les envois de longue durée de très grands fichiers restent donc actifs tant que l'utilisateur progresse, mais les envois véritablement abandonnés sont nettoyés en moins d'une semaine.
+
+Qui supprime un envoi incomplet (ce job, le client avec `DELETE /api/v1/uploads/{tus_id}`, ou le serveur) ne supprime ses objets que s'il a lui-même supprimé l'envoi. Un envoi validé entre-temps garde ses objets : ils sont désormais ceux de son fichier.
 
 ### 6.5.12 Ajouts au modèle de menace
 
@@ -2111,6 +2115,8 @@ CREATE UNIQUE INDEX share_file_keys_active
 
 **Acceptation et refus :** un partage commence comme invitation en attente (`accepted_at IS NULL`). Le destinataire le vérifie et le désencapsule (flux de réception ci-dessus), puis appelle `POST /api/v1/shares/{id}/accept` avec `{ vxsw }`, qui pose `accepted_at` et `recipient_vxsw` en une seule étape. Une invitation dont une rotation a déjà posé la copie destinataire s'accepte sans `vxsw`, et une copie en place est gardée ([§11.3](#113-rotation-de-la-paire-de-clés-de-partage)). Refuser appelle `POST /api/v1/shares/{id}/deny`, qui révoque le partage et supprime ses copies, sous le verrou du fichier pour un partage de fichier. Rien ne tourne : un partage ne se lit qu'une fois accepté, et son `VXSH` ne porte aucune clé. Les invitations en attente sont listées par `GET /api/v1/shares/incoming`.
 
+**Expéditeur suspendu :** tant que le compte de l'expéditeur est suspendu, ses partages sont hors d'atteinte. Chaque lecture partagée et l'acceptation les traitent comme introuvables, la liste des invitations reçues et le compteur des invitations en attente les écartent. Une suspension ne révoque et ne supprime rien, donc une suspension levée les retrouve entiers, comme un lien suspendu ([§5.11](#511-vxpl---blob-de-lien-public)).
+
 **Copies de la clé d'encapsulation de partage :** chaque invitation porte `senderVxsw`. La copie du destinataire vient avec l'acceptation, ou plus tôt avec une rotation de la paire de clés de partage du destinataire ([§11.3](#113-rotation-de-la-paire-de-clés-de-partage)) : un partage accepté a donc toujours les deux. Les routes de partage ne renvoient que la copie du côté de l'appelant (`vxsw`, `NULL` tant qu'elle manque).
 
 **Accès d'un partage aux collections :** un partage de collection atteint sa collection partagée et chaque collection en dessous dans l'arbre (`collections.parent_id`), quel qu'en soit le créateur. Sortir une collection de l'arbre coupe l'accès, pour elle et tout ce qu'elle contient. Le serveur l'applique à chaque lecture partagée et à la création de sous-collection ([Addenda §21](/fr/CRYPTO_ADDENDUM.md#21-création-de-sous-collection-par-un-éditeur)). Les clés ne donnent que le moyen de lire : les copies du partage pour la collection partagée, puis le `VXCC` de chaque niveau ([§5.14](#514-vxcc---clé-de-collection-encapsulée-par-la-collection-parente)). La lecture d'une collection partagée renvoie les deux, de la plus récente à la plus ancienne (`keys`, `childKeys`), et `GET /api/v1/shares/{shareId}/collections/{collectionId}/key-chain` renvoie toute la chaîne en une lecture : les copies du partage, puis le `VXCC` de chaque niveau jusqu'à la collection. `GET /api/v1/shares/{shareId}/collections/{collectionId}/collections` liste les collections juste sous une collection que le partage atteint, chacune avec ses `VXCC` (`childKeys`), pour que le destinataire parcoure l'arbre un niveau à la fois.
@@ -2491,7 +2497,7 @@ Le client ne peut pas déterminer cryptographiquement si sa version locale est p
 
         Le nom de fichier est chiffré dans `VXFM` et le serveur ne le voit jamais.
 
-      - Le client crée un nouveau téléversement tus via `POST /api/v1/cloud` avec `generation = 0` et **sans** `file_id` dans les métadonnées (nouveau fichier, pas une mise à jour).
+      - Le client crée un nouveau téléversement tus via `POST /api/v1/cloud` avec `generation = 0` et un **nouveau** `file_id` dans les métadonnées, un UUID v7 que génère le client et sous lequel il chiffre le contenu ([§6.5.5](#655-intégration-tus)) : un nouveau fichier, pas une mise à jour.
       - Le client téléverse le texte chiffré via des requêtes `PATCH`.
       - Le client finalise via `POST /api/v1/uploads/{tus_id}/commit` avec les nouveaux `{ vxfk, collectionKeyGeneration, vxfm }` ([§6.5.6.1](#6561-commit)). Le serveur crée une nouvelle ligne `files` et une nouvelle ligne `file_keys` de manière atomique.
 
@@ -2922,10 +2928,12 @@ Les fichiers sont déplacés vers une corbeille par utilisateur avant la suppres
 **Flux de mise à la corbeille :**
 
 1. Le client envoie `POST /api/v1/storage/files/{file_id}/trash`.
-2. Le serveur définit `files.trashed_at = now()`. Le fichier n'est plus visible dans les listings normaux de collection, mais tous les textes chiffrés, les lignes `VXFM`, `VXFK` et `shares` restent intacts.
+2. Le serveur définit `files.trashed_at = now()`. Le fichier n'est plus visible dans les listings normaux de collection, mais tous les textes chiffrés, les lignes `VXFM`, `VXFK` et `shares` restent intacts. Les envois en cours d'une nouvelle version du fichier sont annulés avec lui, comme pour une collection mise à la corbeille : ils ne peuvent plus être validés.
 3. Le serveur répond 204.
 
 **Restauration :** `POST /api/v1/storage/files/{file_id}/restore` efface `trashed_at`. Les fichiers mis à la corbeille sont listés par `GET /api/v1/storage/files/trash`.
+
+Une restauration et une suppression définitive du même fichier ne se chevauchent jamais. Un fichier supprimé avant sa restauration est introuvable (HTTP 404), un fichier restauré avant sa suppression n'est plus dans la corbeille (HTTP 409).
 
 **Suppression définitive (suppression physique) :**
 
@@ -2986,7 +2994,8 @@ La mise à jour anticipée (écriture de `trashed_at` sur chaque descendant) est
 3. Le serveur vérifie que la collection parente n'est pas dans la corbeille.
    Retourne 409 si c'est le cas.
 4. Le serveur efface atomiquement `trashed_at` et `trash_root_id` sur
-   TOUTES les collections et fichiers partageant ce `trash_root_id`.
+   TOUTES les collections et fichiers partageant ce `trash_root_id`. Une collection
+   supprimée avant la restauration est introuvable (HTTP 404).
 5. Le serveur répond 204.
 
 Cela signifie : si l'utilisateur met à la corbeille le dossier `A`, puis met indépendamment à la corbeille le sous-dossier `A/B`, puis restaure `A`, seul `A` revient. `A/B` et son contenu restent dans la corbeille car ils ont été mis à la corbeille par une action utilisateur séparée. C'est le comportement attendu : les actions utilisateur indépendantes ne sont pas annulées par la restauration d'un ancêtre.
@@ -3004,7 +3013,10 @@ soit automatiquement après le TTL de la corbeille (recommandé : 30 jours
 1. Le client envoie `DELETE /api/v1/storage/collections/{id}`.
 2. Le serveur vérifie que la collection est dans la corbeille.
    Retourne **409** si non.
-3. Le serveur collecte récursivement tous les IDs de collections descendantes.
+3. Le serveur vérifie à nouveau que la collection est dans la corbeille
+   (**409** si elle a été restaurée entre-temps) et collecte récursivement
+   tous les IDs de collections descendantes, leurs fichiers et leurs
+   envois en cours.
 4. Le serveur procède atomiquement en une seule transaction :
    - Supprime tous les `shares`, `file_keys`, `file_versions`, `files`
      dans ces collections.
@@ -3019,6 +3031,11 @@ Validation côté serveur :
 - La collection **DOIT** être dans la corbeille (`trashed_at IS NOT NULL`).
   La suppression définitive d'une collection non mise à la corbeille est
   rejetée avec **HTTP 409**.
+- Les restaurations, déplacements et suppressions définitives des
+  collections d'un compte ne se chevauchent jamais.
+- La collection racine du compte ([§8.1](#81-inscription)) contient
+  toutes les autres : elle **NE DOIT PAS** être mise à la corbeille,
+  déplacée ou supprimée (**HTTP 409**), seule ou dans un lot.
 
 #### Purge planifiée de la corbeille
 
@@ -3110,6 +3127,8 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 **Restauration :** non destructive. Le serveur bascule la ligne du fichier sur le texte chiffré, le `VXFM`, la `generation` et la `content_key_generation` de la version, et conserve le contenu courant comme version, selon le réglage de rétention : une restauration peut donc elle-même être annulée. Aucune version n'est abandonnée. `pending_key_rotation` vaut `TRUE` quand le contenu restauré est sous une clé plus ancienne que la dernière, ou quand le fichier était marqué : une révocation a aussi atteint ses anciennes clés ([§11.1.1](#1111-rechiffrement-du-contenu-après-révocation)), `FALSE` sinon. Le contenu restauré ramène son `content_id` et son `content_id_collection_id`, gardés avec la version. `files.max_generation` garde la plus haute génération jamais validée et ne recule jamais. Tout envoi **DOIT** utiliser une génération supérieure à `max_generation` : une génération n'est donc jamais réutilisée sous la même `fileContentKey`, même après une restauration ([§6.3](#63-compteur-de-génération-de-fichier-mutabilité)).
 
 ## Historique des modifications
+
+- **38 :** chaque envoi nomme son fichier à la création, `file_id`, refusé sans lui, copie en conflit comprise (§6.5.5, §11.5.2). Un commit ne prend son envoi que tant qu'il est encore incomplet, et qui supprime un envoi incomplet ne supprime ses objets que s'il a lui-même supprimé l'envoi (§6.5.6.1, §6.5.11). Mettre un fichier à la corbeille annule les envois de ses nouvelles versions, et une restauration et une suppression définitive du même élément ne se chevauchent jamais (§19.1, §19.2). La collection racine du compte n'est jamais mise à la corbeille, déplacée ou supprimée (§19.2). Les partages d'un expéditeur suspendu sont hors d'atteinte jusqu'à la levée de la suspension, sans être révoqués (§11).
 
 - **37 :** un lien de collection atteint chaque collection sous sa collection, hors corbeille, par les `VXCC` encapsulés sous une génération qu'il ouvre sur le parent, avec les routes pour les lister, lister leurs fichiers et les télécharger (§5.11). Une limite de téléchargements est pour un lien de fichier : un lien de collection n'en prend pas (§5.11). Un partage liste les collections juste sous une collection qu'il atteint, avec leurs `VXCC` (§11).
 - **36 :** `VXSI` redéfini avant sa première utilisation (§5.13) : compressé en deflate-raw, rembourré avec Padmé et découpé en blocs de 4 Mio, chacun avec son propre nonce. La péremption est indiquée par une version des données au lieu d'un horodatage : `GET` renvoie `dataVersion`, le `builtFrom` du prochain index. Une écriture de partage serializable qui perd contre une transaction concurrente est rejouée deux fois au plus (§11, §11.1).

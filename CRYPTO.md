@@ -1,6 +1,6 @@
 # VexaHub - Cryptography Specification
 
-> **Document version:** 37
+> **Document version:** 38
 >
 > **Protocol version:** 1
 >
@@ -985,6 +985,8 @@ ciphertext_length = full_segments x SEGMENT_CIPHERTEXT_SIZE_FULL + last_segment_
 
 The **plaintext** size is **never** sent to the **server**. The **server** knows **only** the ciphertext size as `Upload-Length`.
 
+**File id:** every upload names its file at creation, `file_id` in the tus metadata (`fileId` for a direct upload): the file it versions, or for a new file the UUID v7 the client generates, already bound into the AAD of every segment ([§5.3](#53-vxfc---file-content-segment)). The server **MUST** refuse a creation without it (HTTP 400).
+
 ### 6.5.6 Upload lookup flow
 
 Before **creating** a new tus upload, the **client** queries the **server** to detect a **resumable upload** or an **existing** committed file, and to learn the storage part size of the upload ([§6.5.7](#657-resume-alignment)):
@@ -1065,7 +1067,7 @@ The commit endpoint performs the following atomically within a single transactio
 3. **New file:** creates the `files` row, including `vxfm`, with `content_key_generation = 0`, and the `file_keys` row with `vxfk`, `key_generation = 0` and `collection_key_generation` set to the latest collection key generation.
 4. **New version:** keeps the previous generation as a version ([§19.5](#195-file-versions)), then updates the `files` row (generation bump, `vxfm`) and sets `content_key_generation` to the latest `key_generation` in `file_keys`, and `pending_key_rotation` and `key_rotation_pending` to `FALSE`. For a stale file, the `file_keys` row with the new `vxfk` comes first, at the next `key_generation` and with the latest `collection_key_generation`, with the `share_file_keys` rows of `shareKeys` and the `public_link_keys` rows of `linkKeys` at the same generation, and the content is under it. Otherwise no `file_keys` row is created.
 5. **Re-encryption:** as a new version with a fresh key, except that the previous generation is not kept: its object is deleted after the commit ([§11.1.1](#1111-content-re-encryption-after-revocation)).
-6. Marks the `tus_uploads` row as completed.
+6. Marks the `tus_uploads` row as completed, only if it is still incomplete. An upload abandoned or expired before the commit ends is refused (HTTP 404), and the commit leaves nothing behind.
 
 **Invariant:** `files.vxfm` and the current content are always encrypted under the `fileKey` at `files.content_key_generation`. The file routes return two keys: `vxfk`, the `VXFK` at `content_key_generation`, to read the content and `files.vxfm`, and `latestVxfk`, the `VXFK` at the latest `key_generation`, to encrypt a new version. They differ only after a key rotation ([§11.1](#111-share-revocation)).
 
@@ -1073,7 +1075,7 @@ The route parameter is the tus upload id (`tusId`), not the `tus_uploads` row id
 
 For a **new file**, the client **MUST** generate `fileKey` via CSPRNG, derive `fileKeyWrapKey` from the parent `collectionKey`, wrap `fileKey` into the `VXFK` blob, derive `fileMetadataKey` from `fileKey`, and encrypt the file metadata into the `VXFM` blob **before** calling commit. For a **new version**, the client unwraps `latestVxfk`, encrypts the content and the `VXFM` under that `fileKey`, and sends no `vxfk`. For a stale file, it generates a new `fileKey` instead, wraps it under the latest `collectionKey`, under the key of each file share and under the key of each public link, and encrypts the content and the `VXFM` under it. The server validates the blob formats ([§5](#5-binary-blob-formats)) but cannot verify cryptographic correctness (zero-knowledge).
 
-If the upload targets an existing file (`file_id` set in tus metadata, or in the direct upload metadata), the server enforces:
+If the upload targets an existing file (its `file_id` names a file of the user), the server enforces:
 
 - **Monotonic generation:** `generation` **MUST** be greater than `files.max_generation`, at upload creation and again at commit. The commit sets `generation` and `max_generation` to the new value in the same transaction ([§6.3](#63-file-generation-counter-mutability)).
 - **Optimistic concurrency:** when the client sends the generation its update is based on (`expected_generation` in tus metadata, `expectedGeneration` in direct upload metadata), the server **MUST** check `files.generation` against it inside the commit transaction and reject with HTTP 409 on mismatch ([§11.5.2](#1152-resolution-flow)).
@@ -1226,7 +1228,7 @@ CREATE TABLE tus_uploads (
     tus_id        TEXT NOT NULL UNIQUE,       -- tus upload id, used in /api/v1/cloud/{tusId}
     crypto_version SMALLINT NOT NULL DEFAULT 1,
     user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    file_id       UUID,                       -- NULL until commit
+    file_id       UUID,                       -- set at creation, the file it commits to
     collection_id UUID NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     content_id    BYTEA NOT NULL,             -- 32 bytes BLAKE3_keyed
     reencrypt_content_id BYTEA,               -- §11.1.1: content_id of the content re-encrypted
@@ -1273,6 +1275,8 @@ CREATE INDEX tus_uploads_user_collection
 ### 6.5.11 Abandoned upload garbage collection
 
 A scheduled job **MUST** periodically (recommended: hourly) remove rows from `tus_uploads` where `completed_at IS NULL AND expires_at < now()`, and **MUST** delete the corresponding object at `storage_path` from the storage. The default TTL for an incomplete upload is **7 days** from `created_at`, refreshed to 7 days on each successful `PATCH`. Long-running uploads of very large files therefore stay alive as long as the user is making progress, but truly abandoned uploads are reaped within a week.
+
+Whoever removes an incomplete upload (this job, the client with `DELETE /api/v1/uploads/{tus_id}`, or the server) removes its objects only if it removed the upload itself. An upload committed meanwhile keeps its objects: they are its file now.
 
 ### 6.5.12 Threat model additions
 
@@ -2220,6 +2224,8 @@ CREATE UNIQUE INDEX share_file_keys_active
 
 **Acceptance and refusal:** a share starts as a pending invitation (`accepted_at IS NULL`). The recipient verifies and unwraps it (receive flow above), then calls `POST /api/v1/shares/{id}/accept` with `{ vxsw }`, which sets `accepted_at` and `recipient_vxsw` in one step. An invitation whose recipient copy a rotation set already is accepted without `vxsw`, and a copy in place is kept ([§11.3](#113-sharing-keypair-rotation)). Refusing calls `POST /api/v1/shares/{id}/deny`, which revokes the share and deletes its share copies, under the lock of the file for a file share. Nothing rotates: a share is read only once accepted, and its `VXSH` carries no key. Pending invitations are listed by `GET /api/v1/shares/incoming`.
 
+**Suspended sender:** while the sender's account is suspended, its shares are out of reach. Every shared read and the acceptance treat them as not found, the incoming list and the pending count leave them out. A suspension revokes and deletes nothing, so a lifted suspension finds them whole, like a suspended link ([§5.11](#511-vxpl---public-link-blob)).
+
 **Share wrap key copies:** every invitation carries `senderVxsw`. The recipient's copy comes with the acceptance, or earlier with a sharing keypair rotation of the recipient ([§11.3](#113-sharing-keypair-rotation)), so an accepted share always has both. The share routes return the copy of the caller's side only (`vxsw`, `NULL` while it is missing).
 
 **Collection access of a share:** a collection share reaches its shared collection and every collection below it in the tree (`collections.parent_id`), whoever created them. Moving a collection out of the tree cuts the access, for it and everything below. The server enforces it on every shared read and on sub-collection creation ([Addendum §21](CRYPTO_ADDENDUM.md#21-sub-collection-creation-by-an-editor)). The keys only give the means to read: the share copies of the shared collection, then the `VXCC` of each level ([§5.14](#514-vxcc---child-wrapped-collection-key)). A shared collection read returns both, latest first (`keys`, `childKeys`), and `GET /api/v1/shares/{shareId}/collections/{collectionId}/key-chain` returns the whole chain in one read: the share copies, then the `VXCC` of each level down to the collection. `GET /api/v1/shares/{shareId}/collections/{collectionId}/collections` lists the collections right below one the share reaches, each with its `VXCC` (`childKeys`), so the recipient walks the tree one level at a time.
@@ -2599,7 +2605,7 @@ The client cannot determine cryptographically whether the local version is newer
       ```
 
       The filename is encrypted inside `VXFM` so the server never sees it.
-      - Client creates a new tus upload via `POST /api/v1/cloud` with `generation = 0` and **no** `file_id` in metadata (new file, not an update).
+      - Client creates a new tus upload via `POST /api/v1/cloud` with `generation = 0` and a **new** `file_id` in metadata, a UUID v7 the client generates and encrypts the content under ([§6.5.5](#655-tus-integration)): a new file, not an update.
       - Client uploads ciphertext via `PATCH` requests.
       - Client commits via `POST /api/v1/uploads/{tus_id}/commit` with the new `{ vxfk, collectionKeyGeneration, vxfm }` ([§6.5.6.1](#6561-commit)). The server creates a new `files` row and `file_keys` row atomically.
 
@@ -3095,10 +3101,12 @@ Files are moved to a per-user trash before permanent deletion. This gives users 
 **Trash flow:**
 
 1. Client sends `POST /api/v1/storage/files/{file_id}/trash`.
-2. Server sets `files.trashed_at = now()`. The file is no longer visible in normal collection listings but all ciphertext, `VXFM`, `VXFK`, and `shares` rows remain intact.
+2. Server sets `files.trashed_at = now()`. The file is no longer visible in normal collection listings but all ciphertext, `VXFM`, `VXFK`, and `shares` rows remain intact. The in-progress uploads of a new version of the file are cancelled with it, as for a trashed collection: they can no longer be committed.
 3. Server responds 204.
 
 **Restore:** `POST /api/v1/storage/files/{file_id}/restore` clears `trashed_at`. Trashed files are listed by `GET /api/v1/storage/files/trash`.
+
+A restore and a permanent deletion of the same file never overlap. A file deleted before its restore is not found (HTTP 404), a file restored before its deletion is no longer in the trash (HTTP 409).
 
 **Permanent deletion (hard delete):**
 
@@ -3157,7 +3165,8 @@ The eager update (writing `trashed_at` to every descendant) is acceptable becaus
    "Restore the parent collection instead".
 3. Server verifies the parent collection is not trashed. Returns 409 if so.
 4. Server atomically clears `trashed_at` and `trash_root_id` on ALL
-   collections and files that share this `trash_root_id`.
+   collections and files that share this `trash_root_id`. A collection
+   deleted before the restore is not found (HTTP 404).
 5. Server responds 204.
 
 This means: if the user trashes folder `A`, then independently trashes subfolder `A/B`, then restores `A`, only `A` comes back. `A/B` and its contents stay in trash because they were trashed by a separate user action. This is the expected behavior: independent user actions are not undone by restoring an ancestor.
@@ -3172,7 +3181,9 @@ Triggered either by the user explicitly emptying trash, or automatically after t
 
 1. Client sends `DELETE /api/v1/storage/collections/{id}`.
 2. Server verifies the collection is trashed. Returns **409** if not.
-3. Server recursively collects all descendant collection IDs.
+3. Server checks again that the collection is trashed (**409** if it was
+   restored meanwhile) and recursively collects all descendant collection
+   IDs, their files and their in-progress uploads.
 4. Server atomically in a single transaction:
    - Deletes all `shares`, `file_keys`, `file_versions`, `files`
      within those collections.
@@ -3187,6 +3198,11 @@ Server-side validation:
 - The collection **MUST** be trashed (`trashed_at IS NOT NULL`).
   Permanent deletion of a non-trashed collection is rejected
   with **HTTP 409**.
+- Restores, moves and permanent deletions of the collections of an
+  account never overlap.
+- The root collection of the account ([§8.1](#81-registration)) holds
+  every other one: it **MUST NOT** be trashed, moved or deleted
+  (**HTTP 409**), alone or in a batch.
 
 #### Scheduled trash purge
 
@@ -3278,6 +3294,8 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 **Restore:** non-destructive. The server switches the file row to the version's ciphertext, `VXFM`, `generation` and `content_key_generation`, and keeps the current content as a version, according to the retention setting, so a restore can itself be undone. No version is discarded. `pending_key_rotation` is `TRUE` when the restored content is under an older key than the latest one, or when the file was marked: a revocation reached its older keys too ([§11.1.1](#1111-content-re-encryption-after-revocation)), `FALSE` otherwise. The restored content brings back its `content_id` and `content_id_collection_id`, kept with the version. `files.max_generation` keeps the highest generation ever committed and is never moved back. Every upload **MUST** use a generation greater than `max_generation`, so a generation is never reused under the same `fileContentKey`, even after a restore ([§6.3](#63-file-generation-counter-mutability)).
 
 ## Changelog
+
+- **38:** every upload names its file at creation, `file_id`, refused without it, a conflicted copy included (§6.5.5, §11.5.2). A commit takes its upload only while it is still incomplete, and whoever removes an incomplete upload removes its objects only if it removed the upload itself (§6.5.6.1, §6.5.11). Trashing a file cancels the uploads of its new versions, and a restore and a permanent deletion of the same item never overlap (§19.1, §19.2). The root collection of the account is never trashed, moved or deleted (§19.2). The shares of a suspended sender are out of reach until the suspension is lifted, without being revoked (§11).
 
 - **37:** a collection link reaches every collection below its collection, not in the trash, through the `VXCC` wrapped under a generation it opens on the parent, with the routes to list them, their files and download them (§5.11). A download limit is for a file link: a collection link takes none (§5.11). A share lists the collections right below one it reaches, with their `VXCC` (§11).
 - **36:** `VXSI` redefined before its first use (§5.13): compressed with deflate-raw, padded with Padmé and cut into blocks of 4 MiB, each with its own nonce. Staleness is told by a data version instead of a timestamp: `GET` returns `dataVersion`, the `builtFrom` of the next index. A serializable share write that loses to a concurrent transaction runs again at most twice (§11, §11.1).
