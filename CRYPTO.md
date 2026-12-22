@@ -1,6 +1,6 @@
 # VexaHub - Cryptography Specification
 
-> **Document version:** 39
+> **Document version:** 40
 >
 > **Protocol version:** 1
 >
@@ -906,7 +906,7 @@ The `generation` field is 32 bits, providing 4 billion modifications per file. T
 
 ### 6.5 Content Identification and Resumable Upload Integration
 
-VexaHub uses the [tus 1.0.0][tus_protocol] resumable upload protocol for file uploads between clients and the server, with one exception: files whose plaintext is smaller than **5 MiB** are sent in a single request to `POST /api/v1/uploads/direct` (multipart body with a `metadata` field carrying `vxfm`, and `vxfk` with `collectionKeyGeneration`, plus `keyGeneration` for an existing file, for a new file, a stale file or a re-encryption only ([§6.5.6.1](#6561-commit)), and the upload parameters, and a `ciphertext` file part). The server rejects a direct upload whose ciphertext exceeds **5 MiB + 370 bytes** (5 segments of 74 bytes of overhead). The ciphertext format is identical in both paths. This section specifies how the cryptographic design integrates with **tus**, and how the **client** identifies file content in a way that preserves the **zero-knowledge** guarantee.
+VexaHub uses the [tus 1.0.0][tus_protocol] resumable upload protocol for file uploads between clients and the server, with one exception: files whose plaintext is smaller than **5 MiB** are sent in a single request to `POST /api/v1/uploads/direct` (multipart body with a `metadata` field carrying `vxfm`, and `vxfk` with `collectionKeyGeneration`, for a new file, a stale file or a re-encryption only, `keyGeneration` for an existing file ([§6.5.6.1](#6561-commit)), and the upload parameters, and a `ciphertext` file part). The server rejects a direct upload whose ciphertext exceeds **5 MiB + 370 bytes** (5 segments of 74 bytes of overhead). The ciphertext format is identical in both paths. This section specifies how the cryptographic design integrates with **tus**, and how the **client** identifies file content in a way that preserves the **zero-knowledge** guarantee.
 
 ### 6.5.1 Goals
 
@@ -1015,7 +1015,9 @@ The server always answers **200 OK** with:
 
 - **`{ "kind": "incomplete", "uploadId": "...", "tusId": "...", "fileId": "...", "vxfk": "...", "uploadOffset": <int>, "generation": <int>, "expiresAt": "..." }`**:
 
-  An incomplete upload exists for this user with this `content_id` in this collection. `fileId` is always present: a resume encrypts its next segments under it, a new file included. `vxfk` is present when the upload carries one (a new file or a stale file). The client SHOULD send a tus `HEAD` to the upload URL (`/api/v1/cloud/{tusId}`) to confirm the offset, then resume with `PATCH` requests.
+  An incomplete upload exists for this user with this `content_id` in this collection. `fileId` is always present: a resume encrypts its next segments under it, a new file included. `vxfk` is present when the upload carries one (a new file or a stale file). The client SHOULD send a tus `HEAD` to the upload URL (`/api/v1/cloud/{tusId}`) to confirm the offset, then resume with `PATCH` requests ([§6.5.7](#657-resume-alignment)).
+
+  The segments already sent are bound to a file, a generation and a file key. The client **MUST** resume only an upload of the same `fileId` and `generation` as what it is about to send. For a new file, that is an upload at generation 0, whose `fileId` becomes the id of the new file. It leaves any other upload alone and creates its own: resumed, it would make a file that never decrypts. For the same reason, the server **MUST** leave out of the lookup an upload whose file got a new key since it started.
 
 - **`{ "kind": "committed", "fileId": "...", "generation": <int> }`**:
 
@@ -1034,7 +1036,7 @@ Content-Type: application/json
 {
     "vxfk": "<base64url>",            // VXFK blob (78 bytes), new file or stale file only
     "collectionKeyGeneration": <int>, // with vxfk: the collection key generation it is wrapped under
-    "keyGeneration": <int>,           // with vxfk of an existing file: its generation, the latest plus one
+    "keyGeneration": <int>,           // existing file only: the generation of the file key the version is under
     "shareKeys": [                    // with vxfk of a stale file: one per active file share
         { "shareId": "<uuid>", "vxfk": "<base64url>" }
     ],
@@ -1050,13 +1052,13 @@ A file is **stale** when one of its file shares was revoked or one of its public
 - **New file:** `vxfk` is **required** (HTTP 400 otherwise).
 - **New version of a stale file:** `vxfk` is **required**, a fresh `fileKey` under the latest collection key (HTTP 409 otherwise, with the latest generation). The old key stays known to whoever the collection or the file was shared with, so new content never goes under it. `keyGeneration` names the generation of the fresh key, the latest `key_generation` plus one (HTTP 409 otherwise, with the latest generation, [§5.8](#58-vxck---wrapped-collection-key)).
 - **Re-encryption** of the current content ([§11.1.1](#1111-content-re-encryption-after-revocation)): `vxfk` is **required** (HTTP 400 otherwise), a fresh `fileKey` with its `keyGeneration`, as for a stale file.
-- **New version of any other file:** `vxfk` is **refused** (HTTP 400): a new version keeps the file key, which its shares and links already hold. A version that keeps the key is refused (HTTP 409, with the latest generation) if a file share of the file was revoked or a public link of the file ended meanwhile: the client sends it again with a fresh key.
+- **New version of any other file:** `vxfk` is **refused** (HTTP 400): a new version keeps the file key, which its shares and links already hold. A version that keeps the key is refused (HTTP 409, with the latest generation) if a file share of the file was revoked or a public link of the file ended meanwhile: the client sends it again with a fresh key. `keyGeneration` is **required**: it names the file key the version is encrypted under, and **MUST** be the latest one (HTTP 409 otherwise, with the latest generation). A key added since the client read the file, by a rotation of the file key ([§11.1](#111-share-revocation)), is not the one of the content: recorded under it, the version would never decrypt. The client reads the file again and encrypts the whole version again.
 
 `shareKeys` comes with the `vxfk` of a stale file: the fresh `fileKey` wrapped under the `shareFileKeyWrapKey` of each active share of the file, pending or accepted, from its `senderVxsw` ([§5.15](#515-vxsw---share-wrap-key-copy)). The server checks it under the lock of the file: it **MUST** cover every active share of the file exactly once and nothing else (HTTP 409 otherwise, with the expected shares: the client reads the rotation plan of the file again, [§11.1](#111-share-revocation)). The file shares keep their access across the version. The share ids come from `GET /api/v1/shares/files/{file_id}/rotation-plan`, empty for a file without a file share.
 
 `linkKeys` comes with it too: the fresh `fileKey` wrapped under the `publicLinkWrapKey` of each active public link of the file, from its `ownerVxlw` ([§5.16](#516-vxlw---link-wrap-key-copy)), at the new generation. The server checks it under the same lock: it **MUST** cover every active link of the file exactly once (HTTP 409 otherwise, with the expected links). The links keep serving across the version ([§5.11](#511-vxpl---public-link-blob)). The rotation plan of the file lists them.
 
-`collectionKeyGeneration` comes with every `vxfk`. The server checks it under the lock of the collection: it **MUST** be the latest generation (HTTP 409 otherwise, with the latest generation: the client reads the collection keys again and wraps again). A collection waiting for its key rotation takes no new file and no new version (HTTP 409, [§11.1](#111-share-revocation)). The tus creation applies the same rules early: `vxfk` in its metadata only for a new file, a stale file or a re-encryption (HTTP 400 otherwise), no upload into a collection waiting for its rotation (HTTP 409). `shareKeys` and `keyGeneration` are sent at commit only.
+`collectionKeyGeneration` comes with every `vxfk`. The server checks it under the lock of the collection: it **MUST** be the latest generation (HTTP 409 otherwise, with the latest generation: the client reads the collection keys again and wraps again). A collection waiting for its key rotation takes no new file and no new version (HTTP 409, [§11.1](#111-share-revocation)). The tus creation applies the same rules early: `vxfk` in its metadata only for a new file, a stale file or a re-encryption (HTTP 400 otherwise), no upload into a collection waiting for its rotation (HTTP 409), and for a version that keeps the file key, `key_generation` in its metadata, the latest generation (HTTP 400 without it, HTTP 409 with the latest generation if it is another one). The other key fields are sent at commit only. A tus upload refused at commit because its `generation` is taken, because the file is no longer at its `expected_generation`, or because its `keyGeneration` is not the latest can never be committed: the server discards it.
 
 The lock taken is the one of the collection named by the upload, before the file is read: a move or a key rotation of the file cannot run in between. The latest generation of the collection key is read once the lock is held, never before it. A version **MUST** be refused (HTTP 409) if the file is not in that collection, moved before the request or while it waited for the lock: its keys and its `content_id` are for the collection the client read, so the client reads the file again.
 
@@ -1073,7 +1075,7 @@ The commit endpoint performs the following atomically within a single transactio
 
 The route parameter is the tus upload id (`tusId`), not the `tus_uploads` row id. The `VXFM` minimum is 66 bytes: 50-byte header and nonce, plus the 16-byte tag.
 
-For a **new file**, the client **MUST** generate `fileKey` via CSPRNG, derive `fileKeyWrapKey` from the parent `collectionKey`, wrap `fileKey` into the `VXFK` blob, derive `fileMetadataKey` from `fileKey`, and encrypt the file metadata into the `VXFM` blob **before** calling commit. For a **new version**, the client unwraps `latestVxfk`, encrypts the content and the `VXFM` under that `fileKey`, and sends no `vxfk`. For a stale file, it generates a new `fileKey` instead, wraps it under the latest `collectionKey`, under the key of each file share and under the key of each public link, and encrypts the content and the `VXFM` under it. The server validates the blob formats ([§5](#5-binary-blob-formats)) but cannot verify cryptographic correctness (zero-knowledge).
+For a **new file**, the client **MUST** generate `fileKey` via CSPRNG, derive `fileKeyWrapKey` from the parent `collectionKey`, wrap `fileKey` into the `VXFK` blob, derive `fileMetadataKey` from `fileKey`, and encrypt the file metadata into the `VXFM` blob **before** calling commit. For a **new version**, the client unwraps `latestVxfk`, encrypts the content and the `VXFM` under that `fileKey`, names its generation (`latestKeyGeneration`) in `keyGeneration`, and sends no `vxfk`. For a stale file, it generates a new `fileKey` instead, wraps it under the latest `collectionKey`, under the key of each file share and under the key of each public link, and encrypts the content and the `VXFM` under it. The server validates the blob formats ([§5](#5-binary-blob-formats)) but cannot verify cryptographic correctness (zero-knowledge).
 
 If the upload targets an existing file (its `file_id` names a file of the user), the server enforces:
 
@@ -1084,39 +1086,26 @@ Clients compute the next generation as `max_generation + 1`, read from `GET /api
 
 ### 6.5.7 Resume alignment
 
-A tus `PATCH` **MAY** contain any number of bytes, and may interrupt at any byte boundary. When an interrupted upload is resumed via `HEAD` followed by `PATCH`, the server-reported `Upload-Offset` may fall in the middle of a **VexaHub** crypto segment or a storage part. The client **MUST NOT** submit ciphertext starting at that arbitrary offset, because `XChaCha20-Poly1305` does not support partial **AEAD** writes and the storage requires all non-trailing parts to have identical size.
+A tus `PATCH` may be interrupted at any byte boundary. The server keeps whole storage parts only ([§6.5.7.1](#6571-storage-layer-alignment)), so the `Upload-Offset` it reports is always a storage part boundary, or the `Upload-Length` once everything is stored. The client **MUST NOT** submit ciphertext starting at any other offset, because `XChaCha20-Poly1305` does not support partial **AEAD** writes and the storage requires all non-trailing parts to have identical size.
 
-The rewind target **MUST** satisfy two alignment constraints:
+The resume offset **MUST** satisfy two alignment constraints:
 
 1. **Segment-aligned**: the offset **MUST** fall on a segment ciphertext boundary (`offset % SEGMENT_CIPHERTEXT_SIZE_FULL == 0`), because `XChaCha20-Poly1305` does not support partial **AEAD** writes. A segment is a single atomic encryption unit.
 
 2. **Storage-part-aligned**: the offset **MUST** fall on a storage part boundary. The storage splits uploads into fixed-size parts for multipart transfer; all non-trailing parts must have identical size. Resuming mid-part produces an undersized part that causes the multipart finalization to fail. The part size is defined as `STORAGE_PART_SIZE = SEGMENT_CIPHERTEXT_SIZE_FULL * STORAGE_PART_SEGMENTS`.
 
-`STORAGE_PART_SEGMENTS` depends on the ciphertext length of the upload and is fixed for its whole life: larger uploads get larger parts. It is always a multiple of 8. The server gives it with the lookup (`patchSegments`, [§6.5.6](#656-upload-lookup-flow)). The client **MUST** use that value, never a constant or its own computation, and **SHOULD** send each `PATCH` body as whole storage parts, the last one excepted.
+`STORAGE_PART_SEGMENTS` depends on the ciphertext length of the upload and is fixed for its whole life: larger uploads get larger parts. It is always a multiple of 8. The server gives it with the lookup (`patchSegments`, [§6.5.6](#656-upload-lookup-flow)). The client **MUST** use that value, never a constant or its own computation, and **MUST** send each `PATCH` body as whole storage parts, the last one excepted.
 
 A storage part is a whole number of segments, so aligning to storage parts also satisfies segment alignment.
 
 Resume procedure:
 
 1. Client sends `HEAD {tus_url}` and reads `Upload-Offset` (`O`).
-2. Client computes the storage-part-aligned resume offset:
+2. Client goes on from `O`, never from the offset it expected. `O` may be behind it, when a part of the last `PATCH` was not kept, or ahead of it, when a `PATCH` that failed for the client was stored. The client **MUST** discard any ciphertext prepared for another offset.
+3. If `O` equals the `Upload-Length`, nothing is left to send and the client commits ([§6.5.6.1](#6561-commit)). It **MUST NOT** commit before.
+4. Otherwise, client resumes with `PATCH` from `O`, re-deriving each segment nonce from `(generation, segment_index)` as defined in [§6.2](#62-per-segment-nonce-derivation).
 
-   ```rs
-       raw_segment  = floor(O / SEGMENT_CIPHERTEXT_SIZE_FULL)
-       aligned_seg  = raw_segment - (raw_segment % STORAGE_PART_SEGMENTS)
-       aligned_off  = aligned_seg * SEGMENT_CIPHERTEXT_SIZE_FULL
-   ```
-
-3. If `O > aligned_off`, the server holds a partial storage part. The client **MUST** request the server to truncate the upload back to `aligned_off` via the custom endpoint:
-
-   ```rs
-       POST /api/v1/uploads/{tus_id}/rewind
-       { "to_offset": <aligned_off> }
-   ```
-
-   The server **MUST** verify the requested offset is storage-part-aligned, truncate the underlying storage object, set the offset of the upload to it, and respond 204. An offset that is not storage-part-aligned is refused with `HTTP 400 Bad Request`, whose `params.earliestValidOffset` gives the start of the last completed storage part.
-
-4. Client resumes with `PATCH` from `aligned_off`, re-deriving each segment nonce from `(generation, segment_index)` as defined in [§6.2](#62-per-segment-nonce-derivation).
+The `Upload-Offset` in the answer to a `PATCH` is followed the same way.
 
 The rewind endpoint is **NOT** part of the tus standard. It is a **VexaHub** extension necessary because tus alone cannot express the constraint that uploads must be aligned to **AEAD** segment and storage part boundaries.
 
@@ -1124,9 +1113,9 @@ The rewind endpoint is **NOT** part of the tus standard. It is a **VexaHub** ext
 
 The **VexaHub** server persists upload data to storage. The server internally translates tus `PATCH` requests into multipart upload parts. This section specifies constraints that bridge the cryptographic segment model with the **server's multipart** upload mechanics.
 
-**Client-side invariant:** Every tus `PATCH` request **MUST** contain one or more **complete** `VXFC` ciphertext segments. The client **MUST NOT** send a partial segment in a `PATCH` body. This is enforced by the client's encryption pipeline: the client encrypts a full plaintext segment into a `VXFC` blob and only then writes it to the `PATCH` stream. The last `PATCH` of an upload **MAY** contain a final segment shorter than `SEGMENT_CIPHERTEXT_SIZE_FULL` (because the last plaintext segment may be shorter than 1 MiB), but it is still a **complete** `VXFC` blob.
+**Client-side invariant:** Every tus `PATCH` request **MUST** contain one or more **complete** `VXFC` ciphertext segments, in whole storage parts. The client **MUST NOT** send a partial segment in a `PATCH` body. This is enforced by the client's encryption pipeline: the client encrypts a full plaintext segment into a `VXFC` blob and only then writes it to the `PATCH` stream. The last `PATCH` of an upload **MAY** contain a final segment shorter than `SEGMENT_CIPHERTEXT_SIZE_FULL` (because the last plaintext segment may be shorter than 1 MiB), but it is still a **complete** `VXFC` blob.
 
-**Consequence:** If a network interruption occurs mid-`PATCH`, the bytes received by the server may end at an arbitrary offset. The server stores trailing bytes that fall below the minimum part size as an **incomplete part** (a separate `.part` object). These bytes may contain zero or more complete `VXFC` segments followed optionally by a partial segment. Partial segment bytes are **not usable**.
+**Consequence:** If a network interruption occurs mid-`PATCH`, the bytes received by the server may end at an arbitrary offset. The server **MUST** keep whole parts only: the bytes received after the last whole part are discarded, and the client sends them again.
 
 `XChaCha20-Poly1305` requires the full ciphertext and tag to decrypt.
 
@@ -1136,22 +1125,11 @@ The server **MUST** select a part size that is a multiple of `SEGMENT_CIPHERTEXT
 
 **`HEAD` response handling (mandatory):**
 
-The server reports `Upload-Offset` as `committed_parts_size + incomplete_part_size`. For **VexaHub** uploads, this offset may fall mid-segment when an interruption occurred mid-`VXFC` blob. The server **MUST** intercept `HEAD` responses for **VexaHub** uploads and apply the following logic:
-
-1. Compute `committed_offset` = sum of completed multipart part sizes.
-2. Get `incomplete_part_size` from the `.part` object, or `0` if none exists.
-3. If `(committed_offset + incomplete_part_size)` is divisible by `SEGMENT_CIPHERTEXT_SIZE_FULL`, OR equals `upload_length`, the `.part` bytes are segment-aligned. Report `Upload-Offset = committed_offset + incomplete_part_size`. Do **NOT** delete `.part`.
-4. Otherwise, the `.part` bytes end mid-segment. Delete the `.part` object. Report `Upload-Offset = committed_offset`.
-
-This ensures every `HEAD` response reports a segment-aligned offset, and the server's prepend mechanism only fires when the prepended bytes are themselves complete segments.
-
-> **Why intercept at `HEAD` rather than at every `PATCH`?**
->
-> The server's write method automatically prepends `.part` bytes to the next `PATCH` data. This behavior is correct when `.part` contains complete segments (the prepended bytes are valid `VXFC` blobs). It is corrupting only when `.part` contains a trailing partial segment. Deleting `.part` unconditionally before every write would discard valid complete segments and cause an offset mismatch between the server's reported `Upload-Offset` and the actual committed state. Intercepting at `HEAD` is precise: `.part` is deleted only when its bytes are unsafe to prepend, and the reported offset is always segment-aligned.
+The server **MUST** report `Upload-Offset` as the end of the last part stored with every part before it. Bytes received but not stored, or a part stored after a missing one, are not counted. This ensures every `HEAD` response reports a storage-part-aligned offset.
 
 **Rewind procedure:**
 
-The rewind endpoint exists for cases beyond the `HEAD`-time auto-cleanup: explicit client-initiated rewind (e.g. modify-during-upload per [§6.5.8](#658-generation-transitions-during-in-progress-uploads)), or rewind to an offset earlier than the current `Upload-Offset`.
+A resume needs no rewind, since the reported offset is always aligned. The rewind endpoint exists for an explicit client-initiated rewind.
 
 ```sh
 POST /api/v1/uploads/{tus_id}/rewind
@@ -1171,34 +1149,26 @@ The server **MUST**:
 
    Then verify `to_offset` is storage-part-aligned ([§6.5.7](#657-resume-alignment)). Otherwise reject with `HTTP 400 Bad Request` whose `params.earliestValidOffset` gives the start of the last completed part.
 
-3. Delete the incomplete part object (`{upload_id}.part`) if one exists.
+3. Set the `Upload-Offset` of the upload to `to_offset`.
 
-4. Set the `Upload-Offset` of the upload to `to_offset`.
-
-5. Respond `204 No Content`.
+4. Respond `204 No Content`.
 
 **Locking:** The rewind endpoint **MUST** acquire the same per-upload lock used by tus `PATCH` operations (via the configured **Locker**). Rewind and `PATCH` on the same `upload_id` are mutually exclusive. Concurrent rewind requests on the same `upload_id` are also mutually exclusive.
 
 **Client-side BLAKE3 state on rewind:**
 
-The `content_id` computation in [§6.5.4](#654-streaming-computation) processes plaintext segments incrementally as the client reads the local file. When a rewind occurs, the client's **BLAKE3** hasher state has consumed plaintext segments that are no longer present in the upload.
+The `content_id` is computed over the whole plaintext before the upload is created ([§6.5.4](#654-streaming-computation)), so an offset that moves back does not change it.
 
-After any rewind operation (`HEAD`-time auto-cleanup or explicit rewind endpoint call), the client **MUST**:
+After any rewind, the client **MUST** re-encrypt all segments from `to_offset / SEGMENT_CIPHERTEXT_SIZE_FULL` onward, deriving per-segment nonces from `(generation, segment_index)` per [§6.2](#62-per-segment-nonce-derivation).
 
-1. Discard the in-progress **BLAKE3** hasher state.
-2. Restart `content_id` computation from the beginning of the local plaintext.
-3. Re-encrypt all segments from `to_offset / SEGMENT_CIPHERTEXT_SIZE_FULL` onward, deriving fresh per-segment nonces from `(generation, segment_index)` per [§6.2](#62-per-segment-nonce-derivation).
-
-The recomputed `content_id` **MUST** match the value originally registered with the server in [§6.5.6](#656-upload-lookup-flow). A mismatch indicates the local plaintext changed during the upload; the client **MUST** treat this as a generation transition per [§6.5.8](#658-generation-transitions-during-in-progress-uploads) and start a fresh upload.
-
-> Implementations **MAY** optimize by saving **BLAKE3** hasher state at each segment boundary and restoring on rewind, eliminating the full re-hash. This is a **non-normative** performance enhancement; the spec requires only that the resulting `content_id` is correct.
+If the local plaintext changed during the upload, the client **MUST** treat this as a generation transition per [§6.5.8](#658-generation-transitions-during-in-progress-uploads) and start a fresh upload.
 
 **Invariant summary:**
 
-> At the moment the server's write method begins processing any `PATCH` for a **VexaHub** upload:
+> At any moment, for a **VexaHub** upload:
 >
-> - Either no `.part` object exists for that upload ID, OR
-> - The `.part` object contains exclusively complete `VXFC` segments (its byte length is divisible by `SEGMENT_CIPHERTEXT_SIZE_FULL`, or equals the trailing-segment offset).
+> - The `Upload-Offset` is a storage part boundary, or the `Upload-Length`.
+> - Every segment is stored at the offset of its own index.
 
 Violation produces silent data corruption that is only detectable at download time via **AEAD** authentication failure or **BLAKE3** integrity mismatch.
 
@@ -1243,9 +1213,9 @@ CREATE TABLE tus_uploads (
     expected_current_generation INTEGER       -- optimistic concurrency, see below
 );
 
--- Prevents two concurrent uploads of the same content for the same user
+-- Prevents two concurrent uploads of the same content for the same file
 CREATE UNIQUE INDEX tus_uploads_user_content_active
-    ON tus_uploads (user_id, content_id)
+    ON tus_uploads (user_id, content_id, file_id)
     WHERE completed_at IS NULL;
 
 -- Prevents two concurrent uploads for the same logical file
@@ -2582,14 +2552,14 @@ The client cannot determine cryptographically whether the local version is newer
    1. Client sends `DELETE {tus_url}` to discard the failed upload.
    2. Client fetches the file's current `generation` from the server, value `M`.
    3. Client re-encrypts local content under generation `M+1` nonce space.
-   4. Client creates a new tus upload via `POST /api/v1/cloud` with metadata fields `generation = M+1` AND `expected_current_generation = M`. The server **MUST** persist `expected_current_generation = M` on the resulting `tus_uploads` row.
+   4. Client creates a new tus upload via `POST /api/v1/cloud` with metadata fields `generation = M+1`, `expected_generation = M` and `key_generation`, the generation of the file key it encrypts under ([§6.5.6.1](#6561-commit)). The server **MUST** persist `expected_current_generation = M` on the resulting `tus_uploads` row.
    5. The client uploads ciphertext via `PATCH` requests as usual. The `expected_current_generation` value is **NOT** re-checked on each PATCH (which would be racy and pointless); it is checked exactly once, at commit.
    6. Client unwraps `latestVxfk`, the `fileKey` at the latest
       `key_generation` (or uses the cached one if still in memory), and
       encrypts the content and a new `VXFM` blob under it with generation
       `M+1`. No `VXFK` is sent and no `file_keys` row is created. This is
       a content update, not a key rotation.
-   7. On commit (`POST /api/v1/uploads/{tus_id}/commit` with `{ vxfm }`, see [§6.5.6.1](#6561-commit)), the server validates: if `files.generation != tus_uploads.expected_current_generation`, the server returns HTTP 409 with the actual current generation in the response body and discards the upload. The client **MUST** re-enter conflict resolution from step 1, AND the user **MUST** be re-prompted because their previous decision was based on stale state.
+   7. On commit (`POST /api/v1/uploads/{tus_id}/commit` with `{ keyGeneration, vxfm }`, see [§6.5.6.1](#6561-commit)), the server validates: if `files.generation != tus_uploads.expected_current_generation`, the server returns HTTP 409 with the actual current generation in the response body and discards the upload. The client **MUST** re-enter conflict resolution from step 1, AND the user **MUST** be re-prompted because their previous decision was based on stale state.
    8. On successful validation, the server commits atomically: increments `files.generation` to `M+1`, replaces ciphertext and `files.vxfm`, sets `content_key_generation` to the latest `key_generation`, returns 204.
 
    **Keep both (conflicted copy):**
@@ -2789,6 +2759,7 @@ Breaking changes (any of the following) require a version bump:
 - **OPAQUE** ciphersuite
 - **HKDF** info strings
 - Blob binary formats
+- **AAD** of a blob: its fields, their order or their encoding
 - Wrapping algorithm
 
 **Migration model**: new and old protocol versions coexist in the codebase. On next login under the old version, the client prompts the user, runs a fresh **OPAQUE** registration under the new params, re-wraps `masterKey`, and atomically updates the user row. Users who never log back in remain on the old version **until a forced migration** window is announced.
@@ -3295,6 +3266,7 @@ The value is capped by the plan's maximum. A scheduled job deletes versions whos
 
 ## Changelog
 
+- **40:** the server keeps whole storage parts only, so an offset is always a storage part boundary, and the client sends whole parts (§6.5.7, §6.5.7.1). The client goes on from the offset of the server, behind or ahead of the one it expected, and never commits before everything is stored (§6.5.7). An upload is resumed only for the same file and generation, and the lookup leaves out an upload whose file got a new key since it started (§6.5.6). A version that keeps the file key names its generation, at the tus creation and at commit, refused when it is no longer the latest (§6.5.6.1, §11.5.2). A change of the AAD of a blob bumps the protocol version (§13). Fixed the index of the active uploads of a content, which is per file (§6.5.10). No change to blob formats, AAD or derivations.
 - **39:** `tus_uploads.file_id` is never `NULL`, and the index of the active upload of a file no longer filters on it (§6.5.10). The lookup of an incomplete upload always gives its `fileId`, under which a resume encrypts its next segments, a new file included (§6.5.6).
 - **38:** every upload names its file at creation, `file_id`, refused without it, a conflicted copy included (§6.5.5, §11.5.2). A commit takes its upload only while it is still incomplete, and whoever removes an incomplete upload removes its objects only if it removed the upload itself (§6.5.6.1, §6.5.11). Trashing a file cancels the uploads of its new versions, and a restore and a permanent deletion of the same item never overlap (§19.1, §19.2). The root collection of the account is never trashed, moved or deleted (§19.2). The shares of a suspended sender are out of reach until the suspension is lifted, without being revoked (§11).
 

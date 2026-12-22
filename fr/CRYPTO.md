@@ -1,6 +1,6 @@
 # VexaHub - Spécification cryptographique
 
-> **Version du document :** 39
+> **Version du document :** 40
 >
 > **Version du protocole :** 1
 >
@@ -901,7 +901,7 @@ Le champ `generation` est sur 32 bits, offrant 4 milliards de modifications par 
 
 ### 6.5 Identification du contenu et intégration des envois reprenables
 
-VexaHub utilise le protocole d'envoi reprenable [tus 1.0.0][tus_protocol] pour les envois de fichiers entre clients et serveur, avec une exception : les fichiers dont le clair fait moins de **5 Mio** sont envoyés en une seule requête à `POST /api/v1/uploads/direct` (corps multipart avec un champ `metadata` qui porte `vxfm`, et `vxfk` avec `collectionKeyGeneration`, plus `keyGeneration` pour un fichier existant, pour un nouveau fichier, un fichier périmé ou un rechiffrement seulement ([§6.5.6.1](#6561-commit)), et les paramètres d'envoi, et une partie fichier `ciphertext`). Le serveur refuse un envoi direct dont le texte chiffré dépasse **5 Mio + 370 octets** (5 segments de 74 octets de surcoût). Le format du texte chiffré est identique dans les deux cas. Cette section spécifie comment la conception cryptographique s'intègre avec **tus**, et comment le **client** identifie le contenu du fichier d'une manière qui préserve la garantie **zéro-connaissance**.
+VexaHub utilise le protocole d'envoi reprenable [tus 1.0.0][tus_protocol] pour les envois de fichiers entre clients et serveur, avec une exception : les fichiers dont le clair fait moins de **5 Mio** sont envoyés en une seule requête à `POST /api/v1/uploads/direct` (corps multipart avec un champ `metadata` qui porte `vxfm`, et `vxfk` avec `collectionKeyGeneration`, pour un nouveau fichier, un fichier périmé ou un rechiffrement seulement, `keyGeneration` pour un fichier existant ([§6.5.6.1](#6561-commit)), et les paramètres d'envoi, et une partie fichier `ciphertext`). Le serveur refuse un envoi direct dont le texte chiffré dépasse **5 Mio + 370 octets** (5 segments de 74 octets de surcoût). Le format du texte chiffré est identique dans les deux cas. Cette section spécifie comment la conception cryptographique s'intègre avec **tus**, et comment le **client** identifie le contenu du fichier d'une manière qui préserve la garantie **zéro-connaissance**.
 
 ### 6.5.1 Objectifs
 
@@ -1010,7 +1010,9 @@ Le serveur répond toujours **200 OK** avec :
 
 - **`{ "kind": "incomplete", "uploadId": "...", "tusId": "...", "fileId": "...", "vxfk": "...", "uploadOffset": <int>, "generation": <int>, "expiresAt": "..." }`** :
 
-  Un envoi incomplet existe pour cet utilisateur avec ce `content_id` dans cette collection. `fileId` est toujours présent : une reprise chiffre ses segments suivants sous lui, nouveau fichier compris. `vxfk` est présent quand l'envoi en porte un (un nouveau fichier ou un fichier périmé). Le client DEVRAIT envoyer un tus `HEAD` vers `/api/v1/cloud/{tusId}` pour confirmer le décalage, puis reprendre avec des requêtes `PATCH`.
+  Un envoi incomplet existe pour cet utilisateur avec ce `content_id` dans cette collection. `fileId` est toujours présent : une reprise chiffre ses segments suivants sous lui, nouveau fichier compris. `vxfk` est présent quand l'envoi en porte un (un nouveau fichier ou un fichier périmé). Le client DEVRAIT envoyer un tus `HEAD` vers `/api/v1/cloud/{tusId}` pour confirmer le décalage, puis reprendre avec des requêtes `PATCH` ([§6.5.7](#657-alignement-de-reprise)).
+
+  Les segments déjà envoyés sont liés à un fichier, une génération et une clé de fichier. Le client **DOIT** reprendre uniquement un envoi du même `fileId` et de la même `generation` que ce qu'il s'apprête à envoyer. Pour un nouveau fichier, c'est un envoi à la génération 0, dont le `fileId` devient l'id du nouveau fichier. Il laisse tout autre envoi tranquille et crée le sien : repris, il donnerait un fichier qui ne se déchiffre jamais. Pour la même raison, le serveur **DOIT** écarter de la recherche un envoi dont le fichier a reçu une nouvelle clé depuis son début.
 
 - **`{ "kind": "committed", "fileId": "...", "generation": <int> }`** :
 
@@ -1029,7 +1031,7 @@ Content-Type: application/json
 {
     "vxfk": "<base64url>",            // blob VXFK (78 octets), nouveau fichier ou fichier périmé seulement
     "collectionKeyGeneration": <int>, // avec vxfk : la génération de clé de collection sous laquelle il est encapsulé
-    "keyGeneration": <int>,           // avec le vxfk d'un fichier existant : sa génération, la dernière plus un
+    "keyGeneration": <int>,           // fichier existant seulement : la génération de la clé de fichier de la version
     "shareKeys": [                    // avec le vxfk d'un fichier périmé : un par partage de fichier actif
         { "shareId": "<uuid>", "vxfk": "<base64url>" }
     ],
@@ -1045,13 +1047,13 @@ Un fichier est **périmé** quand un de ses partages de fichier a été révoqu�
 - **Nouveau fichier :** `vxfk` est **obligatoire** (HTTP 400 sinon).
 - **Nouvelle version d'un fichier périmé :** `vxfk` est **obligatoire**, une `fileKey` neuve sous la dernière clé de collection (HTTP 409 sinon, avec la dernière génération). L'ancienne clé reste connue de ceux avec qui la collection ou le fichier était partagé, donc le nouveau contenu ne passe jamais sous elle. `keyGeneration` nomme la génération de la clé neuve, la dernière `key_generation` plus un (HTTP 409 sinon, avec la dernière génération, [§5.8](#58-vxck---clé-de-collection-encapsulée)).
 - **Rechiffrement** du contenu courant ([§11.1.1](#1111-rechiffrement-du-contenu-après-révocation)) : `vxfk` est **requis** (HTTP 400 sinon), une `fileKey` neuve avec sa `keyGeneration`, comme pour un fichier périmé.
-- **Nouvelle version de tout autre fichier :** `vxfk` est **refusé** (HTTP 400) : une nouvelle version garde la clé du fichier, que ses partages et ses liens détiennent déjà. Une version qui garde la clé est refusée (HTTP 409, avec la dernière génération) si un partage de fichier du fichier a été révoqué ou qu'un lien public du fichier a pris fin entre-temps : le client la renvoie avec une clé neuve.
+- **Nouvelle version de tout autre fichier :** `vxfk` est **refusé** (HTTP 400) : une nouvelle version garde la clé du fichier, que ses partages et ses liens détiennent déjà. Une version qui garde la clé est refusée (HTTP 409, avec la dernière génération) si un partage de fichier du fichier a été révoqué ou qu'un lien public du fichier a pris fin entre-temps : le client la renvoie avec une clé neuve. `keyGeneration` est **obligatoire** : elle nomme la clé de fichier sous laquelle la version est chiffrée, et **DOIT** être la dernière (HTTP 409 sinon, avec la dernière génération). Une clé ajoutée depuis que le client a lu le fichier, par une rotation de la clé du fichier ([§11.1](#111-révocation-de-partage)), n'est pas celle du contenu : enregistrée sous elle, la version ne se déchiffrerait jamais. Le client relit le fichier et rechiffre toute la version.
 
 `shareKeys` accompagne le `vxfk` d'un fichier périmé : la `fileKey` neuve encapsulée sous la `shareFileKeyWrapKey` de chaque partage actif du fichier, en attente ou accepté, depuis son `senderVxsw` ([§5.15](#515-vxsw---copie-de-la-clé-dencapsulation-de-partage)). Le serveur le vérifie sous le verrou du fichier : il **DOIT** couvrir chaque partage actif du fichier exactement une fois et rien d'autre (HTTP 409 sinon, avec les partages attendus : le client relit le plan de rotation du fichier, [§11.1](#111-révocation-de-partage)). Les partages de fichier gardent leur accès à travers la version. Les ids de partage viennent de `GET /api/v1/shares/files/{file_id}/rotation-plan`, vide pour un fichier sans partage de fichier.
 
 `linkKeys` l'accompagne aussi : la `fileKey` neuve encapsulée sous la `publicLinkWrapKey` de chaque lien public actif du fichier, depuis son `ownerVxlw` ([§5.16](#516-vxlw---copie-de-la-clé-dencapsulation-de-lien)), à la nouvelle génération. Le serveur le vérifie sous le même verrou : il **DOIT** couvrir chaque lien actif du fichier exactement une fois (HTTP 409 sinon, avec les liens attendus). Les liens continuent de servir à travers la version ([§5.11](#511-vxpl---blob-de-lien-public)). Le plan de rotation du fichier les liste.
 
-`collectionKeyGeneration` accompagne chaque `vxfk`. Le serveur la vérifie sous le verrou de la collection : elle **DOIT** être la dernière génération (HTTP 409 sinon, avec la dernière génération : le client relit les clés de la collection et réencapsule). Une collection en attente de rotation de clé ne prend ni nouveau fichier ni nouvelle version (HTTP 409, [§11.1](#111-révocation-de-partage)). La création tus applique les mêmes règles en amont : `vxfk` dans ses métadonnées seulement pour un nouveau fichier, un fichier périmé ou un rechiffrement (HTTP 400 sinon), aucun envoi dans une collection en attente de rotation (HTTP 409). `shareKeys` et `keyGeneration` ne sont envoyés qu'au commit.
+`collectionKeyGeneration` accompagne chaque `vxfk`. Le serveur la vérifie sous le verrou de la collection : elle **DOIT** être la dernière génération (HTTP 409 sinon, avec la dernière génération : le client relit les clés de la collection et réencapsule). Une collection en attente de rotation de clé ne prend ni nouveau fichier ni nouvelle version (HTTP 409, [§11.1](#111-révocation-de-partage)). La création tus applique les mêmes règles en amont : `vxfk` dans ses métadonnées seulement pour un nouveau fichier, un fichier périmé ou un rechiffrement (HTTP 400 sinon), aucun envoi dans une collection en attente de rotation (HTTP 409), et pour une version qui garde la clé du fichier, `key_generation` dans ses métadonnées, la dernière génération (HTTP 400 sans elle, HTTP 409 avec la dernière génération si c'en est une autre). Les autres champs de clé ne sont envoyés qu'au commit. Un envoi tus refusé au commit parce que sa `generation` est prise, parce que le fichier n'est plus à son `expected_generation`, ou parce que sa `keyGeneration` n'est pas la dernière ne peut plus jamais être validé : le serveur le supprime.
 
 Le verrou pris est celui de la collection indiquée par l'envoi, avant la lecture du fichier : ni déplacement ni rotation de clé du fichier ne peut passer entre les deux. La dernière génération de la clé de collection est lue une fois le verrou tenu, jamais avant. Une version **DOIT** être refusée (HTTP 409) si le fichier n'est pas dans cette collection, déplacé avant la requête ou pendant l'attente du verrou : ses clés et son `content_id` sont pour la collection que le client a lue, le client relit donc le fichier.
 
@@ -1068,7 +1070,7 @@ Le endpoint de commit effectue les opérations suivantes de manière atomique au
 
 Le paramètre de route est l'id d'envoi tus (`tusId`), et non l'id de la ligne `tus_uploads`. Le minimum de `VXFM` est de 66 octets : 50 octets d'en-tête et de nonce, plus le tag de 16 octets.
 
-Pour un **nouveau fichier**, le client **DOIT** générer `fileKey` via CSPRNG, dériver `fileKeyWrapKey` depuis la `collectionKey` parente, envelopper `fileKey` dans le blob `VXFK`, dériver `fileMetadataKey` depuis `fileKey`, et chiffrer les métadonnées du fichier dans le blob `VXFM` **avant** d'appeler le commit. Pour une **nouvelle version**, le client désencapsule `latestVxfk`, chiffre le contenu et le `VXFM` sous cette `fileKey`, et n'envoie pas de `vxfk`. Pour un fichier périmé, il génère à la place une nouvelle `fileKey`, l'encapsule sous la dernière `collectionKey`, sous la clé de chaque partage de fichier et sous la clé de chaque lien public, et chiffre le contenu et le `VXFM` sous elle. Le serveur valide le format des blobs ([§5](#5-formats-de-blob-binaires)) mais ne peut pas vérifier l'exactitude cryptographique (zero-knowledge).
+Pour un **nouveau fichier**, le client **DOIT** générer `fileKey` via CSPRNG, dériver `fileKeyWrapKey` depuis la `collectionKey` parente, envelopper `fileKey` dans le blob `VXFK`, dériver `fileMetadataKey` depuis `fileKey`, et chiffrer les métadonnées du fichier dans le blob `VXFM` **avant** d'appeler le commit. Pour une **nouvelle version**, le client désencapsule `latestVxfk`, chiffre le contenu et le `VXFM` sous cette `fileKey`, nomme sa génération (`latestKeyGeneration`) dans `keyGeneration`, et n'envoie pas de `vxfk`. Pour un fichier périmé, il génère à la place une nouvelle `fileKey`, l'encapsule sous la dernière `collectionKey`, sous la clé de chaque partage de fichier et sous la clé de chaque lien public, et chiffre le contenu et le `VXFM` sous elle. Le serveur valide le format des blobs ([§5](#5-formats-de-blob-binaires)) mais ne peut pas vérifier l'exactitude cryptographique (zero-knowledge).
 
 Si l'upload cible un fichier existant (son `file_id` nomme un fichier de l'utilisateur), le serveur applique :
 
@@ -1079,39 +1081,26 @@ Les clients calculent la génération suivante comme `max_generation + 1`, lue s
 
 ### 6.5.7 Alignement de reprise
 
-Un tus `PATCH` **PEUT** contenir n'importe quel nombre d'octets, et peut s'interrompre à n'importe quelle limite d'octet. Lorsqu'un envoi interrompu est repris via `HEAD` suivi de `PATCH`, le `Upload-Offset` rapporté par le serveur peut se trouver au milieu d'un segment crypto **VexaHub** ou d'une part de stockage. Le client **NE DOIT PAS** soumettre du texte chiffré commençant à ce décalage arbitraire, car `XChaCha20-Poly1305` ne supporte pas les écritures **AEAD** partielles et le stockage exige que toutes les parts non terminales aient une taille identique.
+Un tus `PATCH` peut s'interrompre à n'importe quelle limite d'octet. Le serveur ne garde que des parts de stockage entières ([§6.5.7.1](#6571-alignement-de-la-couche-de-stockage)) : le `Upload-Offset` qu'il rapporte est donc toujours une limite de part de stockage, ou l'`Upload-Length` une fois tout stocké. Le client **NE DOIT PAS** soumettre du texte chiffré commençant à un autre décalage, car `XChaCha20-Poly1305` ne supporte pas les écritures **AEAD** partielles et le stockage exige que toutes les parts non terminales aient une taille identique.
 
-La cible de rembobinage **DOIT** satisfaire deux contraintes d'alignement :
+Le décalage de reprise **DOIT** satisfaire deux contraintes d'alignement :
 
 1. **Alignement segment** : le décalage **DOIT** tomber sur une limite de segment chiffré (`offset % SEGMENT_CIPHERTEXT_SIZE_FULL == 0`), car `XChaCha20-Poly1305` ne supporte pas les écritures **AEAD** partielles. Un segment est une unité de chiffrement atomique unique.
 
 2. **Alignement part de stockage** : le décalage **DOIT** tomber sur une limite de part de stockage. Le stockage découpe les envois en parts de taille fixe pour le transfert multipart ; toutes les parts non terminales doivent avoir une taille identique. Reprendre au milieu d'une part produit une part sous-dimensionnée qui provoque l'échec de la finalisation multipart. La taille de part est définie comme `STORAGE_PART_SIZE = SEGMENT_CIPHERTEXT_SIZE_FULL * STORAGE_PART_SEGMENTS`.
 
-`STORAGE_PART_SEGMENTS` dépend de la longueur chiffrée de l'envoi et reste fixe toute sa vie : les gros envois ont de plus grandes parts. C'est toujours un multiple de 8. Le serveur le donne avec la recherche (`patchSegments`, [§6.5.6](#656-flux-de-recherche-denvoi)). Le client **DOIT** utiliser cette valeur, jamais une constante ni son propre calcul, et **DEVRAIT** envoyer chaque corps de `PATCH` en parts de stockage entières, la dernière exceptée.
+`STORAGE_PART_SEGMENTS` dépend de la longueur chiffrée de l'envoi et reste fixe toute sa vie : les gros envois ont de plus grandes parts. C'est toujours un multiple de 8. Le serveur le donne avec la recherche (`patchSegments`, [§6.5.6](#656-flux-de-recherche-denvoi)). Le client **DOIT** utiliser cette valeur, jamais une constante ni son propre calcul, et **DOIT** envoyer chaque corps de `PATCH` en parts de stockage entières, la dernière exceptée.
 
 Une part de stockage est un nombre entier de segments : l'alignement sur les parts de stockage satisfait donc aussi l'alignement sur les segments.
 
 Procédure de reprise :
 
 1. Le client envoie `HEAD {tus_url}` et lit `Upload-Offset` (`O`).
-2. Le client calcule le décalage de reprise aligné sur les parts de stockage :
+2. Le client continue depuis `O`, jamais depuis le décalage qu'il attendait. `O` peut être en retard sur lui, quand une partie du dernier `PATCH` n'a pas été gardée, ou en avance, quand un `PATCH` qui a échoué pour le client a été stocké. Le client **DOIT** jeter tout texte chiffré préparé pour un autre décalage.
+3. Si `O` est égal à l'`Upload-Length`, il ne reste rien à envoyer et le client lance le commit ([§6.5.6.1](#6561-commit)). Il **NE DOIT PAS** le lancer avant.
+4. Sinon, le client reprend avec `PATCH` depuis `O`, en re-dérivant chaque nonce de segment depuis `(generation, segment_index)` tel que défini en [§6.2](#62-dérivation-de-nonce-par-segment).
 
-   ```rs
-       raw_segment  = floor(O / SEGMENT_CIPHERTEXT_SIZE_FULL)
-       aligned_seg  = raw_segment - (raw_segment % STORAGE_PART_SEGMENTS)
-       aligned_off  = aligned_seg * SEGMENT_CIPHERTEXT_SIZE_FULL
-   ```
-
-3. Si `O > aligned_off`, le serveur détient une part de stockage partielle. Le client **DOIT** demander au serveur de tronquer l'envoi jusqu'à `aligned_off` via l'endpoint personnalisé :
-
-   ```rs
-       POST /api/v1/uploads/{tus_id}/rewind
-       { "to_offset": <aligned_off> }
-   ```
-
-   Le serveur **DOIT** vérifier que le décalage demandé est aligné sur une part de stockage, tronquer l'objet de stockage sous-jacent, y ramener le décalage de l'envoi, et répondre 204. Un décalage non aligné sur une part de stockage est refusé avec `HTTP 400 Bad Request`, dont `params.earliestValidOffset` donne le début de la dernière part de stockage complétée.
-
-4. Le client reprend avec `PATCH` depuis `aligned_off`, en re-dérivant chaque nonce de segment depuis `(generation, segment_index)` tel que défini en [§6.2](#62-dérivation-de-nonce-par-segment).
+Le `Upload-Offset` donné en réponse à un `PATCH` est suivi de la même manière.
 
 L'endpoint rewind ne fait **PAS** partie du standard tus. C'est une extension **VexaHub** nécessaire car tus seul ne peut pas exprimer la contrainte que les envois doivent être alignés sur les limites de segment **AEAD** et de part de stockage.
 
@@ -1119,9 +1108,9 @@ L'endpoint rewind ne fait **PAS** partie du standard tus. C'est une extension **
 
 Le serveur **VexaHub** persiste les données d'envoi vers le stockage. Le serveur traduit en interne les requêtes tus `PATCH` en parties d'envoi multipart. Cette section spécifie les contraintes qui relient le modèle de segment cryptographique avec les mécanismes d'envoi **multipart du serveur**.
 
-**Invariant côté client :** Chaque requête tus `PATCH` **DOIT** contenir un ou plusieurs segments de texte chiffré `VXFC` **complets**. Le client **NE DOIT PAS** envoyer un segment partiel dans un corps de `PATCH`. Ceci est imposé par le pipeline de chiffrement du client : le client chiffre un segment de texte clair complet en un blob `VXFC` et ne l'écrit dans le flux `PATCH` qu'ensuite. Le dernier `PATCH` d'un envoi **PEUT** contenir un segment final plus court que `SEGMENT_CIPHERTEXT_SIZE_FULL` (car le dernier segment de texte clair peut être plus court que 1 Mio), mais c'est tout de même un blob `VXFC` **complet**.
+**Invariant côté client :** Chaque requête tus `PATCH` **DOIT** contenir un ou plusieurs segments de texte chiffré `VXFC` **complets**, en parts de stockage entières. Le client **NE DOIT PAS** envoyer un segment partiel dans un corps de `PATCH`. Ceci est imposé par le pipeline de chiffrement du client : le client chiffre un segment de texte clair complet en un blob `VXFC` et ne l'écrit dans le flux `PATCH` qu'ensuite. Le dernier `PATCH` d'un envoi **PEUT** contenir un segment final plus court que `SEGMENT_CIPHERTEXT_SIZE_FULL` (car le dernier segment de texte clair peut être plus court que 1 Mio), mais c'est tout de même un blob `VXFC` **complet**.
 
-**Conséquence :** Si une interruption réseau survient en plein milieu d'un `PATCH`, les octets reçus par le serveur peuvent se terminer à un décalage arbitraire. Le serveur stocke les octets de queue qui tombent en dessous de la taille minimale de partie comme une **partie incomplète** (un objet `.part` séparé). Ces octets peuvent contenir zéro ou plusieurs segments `VXFC` complets suivis optionnellement d'un segment partiel. Les octets de segment partiel ne sont **pas utilisables**.
+**Conséquence :** Si une interruption réseau survient en plein milieu d'un `PATCH`, les octets reçus par le serveur peuvent se terminer à un décalage arbitraire. Le serveur **DOIT** garder uniquement des parties entières : les octets reçus après la dernière partie entière sont jetés, et le client les renvoie.
 
 `XChaCha20-Poly1305` nécessite le texte chiffré complet et la balise pour déchiffrer.
 
@@ -1131,22 +1120,11 @@ Le serveur **DOIT** sélectionner une taille de partie qui est un multiple de `S
 
 **Gestion des réponses `HEAD` (obligatoire) :**
 
-Le serveur rapporte `Upload-Offset` comme `committed_parts_size + incomplete_part_size`. Pour les envois **VexaHub**, ce décalage peut tomber en milieu de segment lorsqu'une interruption est survenue en plein milieu d'un blob `VXFC`. Le serveur **DOIT** intercepter les réponses `HEAD` pour les envois **VexaHub** et appliquer la logique suivante :
-
-1. Calculer `committed_offset` = somme des tailles des parties multipart complétées.
-2. Obtenir `incomplete_part_size` depuis l'objet `.part`, ou `0` s'il n'en existe pas.
-3. Si `(committed_offset + incomplete_part_size)` est divisible par `SEGMENT_CIPHERTEXT_SIZE_FULL`, OU est égal à `upload_length`, les octets de `.part` sont alignés sur les segments. Rapporter `Upload-Offset = committed_offset + incomplete_part_size`. Ne **PAS** supprimer `.part`.
-4. Sinon, les octets de `.part` se terminent en milieu de segment. Supprimer l'objet `.part`. Rapporter `Upload-Offset = committed_offset`.
-
-Cela garantit que chaque réponse `HEAD` rapporte un décalage aligné sur les segments, et que le mécanisme de préfixe du serveur ne se déclenche que lorsque les octets préfixés sont eux-mêmes des segments complets.
-
-> **Pourquoi intercepter au moment du `HEAD` plutôt qu'à chaque `PATCH` ?**
->
-> La méthode d'écriture du serveur préfixe automatiquement les octets de `.part` aux données du prochain `PATCH`. Ce comportement est correct lorsque `.part` contient des segments complets (les octets préfixés sont des blobs `VXFC` valides). Il est corrupteur uniquement lorsque `.part` contient un segment partiel en queue. Supprimer `.part` inconditionnellement avant chaque écriture supprimerait des segments complets valides et causerait un décalage entre le `Upload-Offset` rapporté par le serveur et l'état validé réel. Intercepter au moment du `HEAD` est précis : `.part` n'est supprimé que lorsque ses octets sont dangereux à préfixer, et le décalage rapporté est toujours aligné sur les segments.
+Le serveur **DOIT** rapporter `Upload-Offset` comme la fin de la dernière partie stockée avec toutes celles qui la précèdent. Les octets reçus mais non stockés, ou une partie stockée après une partie manquante, ne sont pas comptés. Cela garantit que chaque réponse `HEAD` rapporte un décalage aligné sur les parts de stockage.
 
 **Procédure de rembobinage :**
 
-L'endpoint de rembobinage existe pour les cas au-delà du nettoyage automatique au moment du `HEAD` : rembobinage explicite initié par le client (par ex. modification en cours d'envoi selon [§6.5.8](#658-transitions-de-génération-pendant-les-envois-en-cours)), ou rembobinage vers un décalage antérieur au `Upload-Offset` courant.
+Une reprise n'a pas besoin de rembobinage, puisque le décalage rapporté est toujours aligné. L'endpoint de rembobinage existe pour un rembobinage explicite initié par le client.
 
 ```sh
 POST /api/v1/uploads/{tus_id}/rewind
@@ -1166,34 +1144,26 @@ Le serveur **DOIT** :
 
    Vérifier ensuite que `to_offset` est aligné sur une part de stockage ([§6.5.7](#657-alignement-de-reprise)). Sinon, rejeter avec `HTTP 400 Bad Request` dont `params.earliestValidOffset` donne le début de la dernière partie complétée.
 
-3. Supprimer l'objet de partie incomplète (`{upload_id}.part`) s'il en existe un.
+3. Ramener l'`Upload-Offset` de l'envoi à `to_offset`.
 
-4. Ramener l'`Upload-Offset` de l'envoi à `to_offset`.
-
-5. Répondre `204 No Content`.
+4. Répondre `204 No Content`.
 
 **Verrouillage :** L'endpoint de rembobinage **DOIT** acquérir le même verrou par envoi utilisé par les opérations tus `PATCH` (via le **Locker** configuré). Le rembobinage et `PATCH` sur le même `upload_id` sont mutuellement exclusifs. Les requêtes de rembobinage concurrentes sur le même `upload_id` sont également mutuellement exclusives.
 
 **État BLAKE3 côté client lors d'un rembobinage :**
 
-Le calcul de `content_id` en [§6.5.4](#654-calcul-en-flux) traite les segments de texte clair de manière incrémentale au fur et à mesure que le client lit le fichier local. Lorsqu'un rembobinage survient, l'état du hacheur **BLAKE3** du client a consommé des segments de texte clair qui ne sont plus présents dans l'envoi.
+Le `content_id` est calculé sur tout le texte clair avant la création de l'envoi ([§6.5.4](#654-calcul-en-flux)) : un décalage qui recule ne le change donc pas.
 
-Après toute opération de rembobinage (nettoyage automatique au moment du `HEAD` ou appel explicite à l'endpoint de rembobinage), le client **DOIT** :
+Après tout rembobinage, le client **DOIT** re-chiffrer tous les segments depuis `to_offset / SEGMENT_CIPHERTEXT_SIZE_FULL` et au-delà, en dérivant les nonces par segment depuis `(generation, segment_index)` selon [§6.2](#62-dérivation-de-nonce-par-segment).
 
-1. Abandonner l'état du hacheur **BLAKE3** en cours.
-2. Redémarrer le calcul de `content_id` depuis le début du texte clair local.
-3. Re-chiffrer tous les segments depuis `to_offset / SEGMENT_CIPHERTEXT_SIZE_FULL` et au-delà, en dérivant des nonces par segment frais depuis `(generation, segment_index)` selon [§6.2](#62-dérivation-de-nonce-par-segment).
-
-Le `content_id` recalculé **DOIT** correspondre à la valeur initialement enregistrée auprès du serveur en [§6.5.6](#656-flux-de-recherche-denvoi). Une non-correspondance indique que le texte clair local a changé pendant l'envoi ; le client **DOIT** traiter cela comme une transition de génération selon [§6.5.8](#658-transitions-de-génération-pendant-les-envois-en-cours) et démarrer un envoi neuf.
-
-> Les implémentations **PEUVENT** optimiser en sauvegardant l'état du hacheur **BLAKE3** à chaque limite de segment et en le restaurant lors d'un rembobinage, éliminant le re-hachage complet. Il s'agit d'une amélioration de performance **non normative** ; la spec exige uniquement que le `content_id` résultant soit correct.
+Si le texte clair local a changé pendant l'envoi, le client **DOIT** traiter cela comme une transition de génération selon [§6.5.8](#658-transitions-de-génération-pendant-les-envois-en-cours) et démarrer un envoi neuf.
 
 **Résumé des invariants :**
 
-> Au moment où la méthode d'écriture du serveur commence à traiter tout `PATCH` pour un envoi **VexaHub** :
+> À tout moment, pour un envoi **VexaHub** :
 >
-> - Soit aucun objet `.part` n'existe pour cet ID d'envoi, SOIT
-> - L'objet `.part` contient exclusivement des segments `VXFC` complets (sa longueur en octets est divisible par `SEGMENT_CIPHERTEXT_SIZE_FULL`, ou est égale au décalage du segment de queue).
+> - Le `Upload-Offset` est une limite de part de stockage, ou l'`Upload-Length`.
+> - Chaque segment est stocké au décalage de son propre index.
 
 Une violation produit une corruption silencieuse des données qui n'est détectable qu'au moment du téléchargement via un échec d'authentification **AEAD** ou une non-correspondance d'intégrité **BLAKE3**.
 
@@ -1238,9 +1208,9 @@ CREATE TABLE tus_uploads (
     expected_current_generation INTEGER       -- concurrence optimiste, voir ci-dessous
 );
 
--- Empêche deux envois concurrents du même contenu pour le même utilisateur
+-- Empêche deux envois concurrents du même contenu pour le même fichier
 CREATE UNIQUE INDEX tus_uploads_user_content_active
-    ON tus_uploads (user_id, content_id)
+    ON tus_uploads (user_id, content_id, file_id)
     WHERE completed_at IS NULL;
 
 -- Empêche deux envois concurrents pour le même fichier logique
@@ -2473,14 +2443,14 @@ Le client ne peut pas déterminer cryptographiquement si sa version locale est p
    1. Le client envoie `DELETE {tus_url}` pour annuler le téléversement échoué.
    2. Le client récupère la `generation` actuelle du fichier depuis le serveur, valeur `M`.
    3. Le client rechiffre le contenu local sous l'espace de nonces de génération `M+1`.
-   4. Le client crée un nouveau téléversement tus via `POST /api/v1/cloud` avec les champs de métadonnées `generation = M+1` ET `expected_current_generation = M`. Le serveur **DOIT** persister `expected_current_generation = M` sur la ligne `tus_uploads` résultante.
+   4. Le client crée un nouveau téléversement tus via `POST /api/v1/cloud` avec les champs de métadonnées `generation = M+1`, `expected_generation = M` et `key_generation`, la génération de la clé de fichier sous laquelle il chiffre ([§6.5.6.1](#6561-commit)). Le serveur **DOIT** persister `expected_current_generation = M` sur la ligne `tus_uploads` résultante.
    5. Le client téléverse le texte chiffré via des requêtes `PATCH` comme d'habitude. La valeur `expected_current_generation` **n'est PAS** revérifiée à chaque PATCH (ce qui serait sujet aux courses et inutile) ; elle est vérifiée exactement une fois, à la validation.
    6. Le client désencapsule `latestVxfk`, la `fileKey` à la dernière
       `key_generation` (ou utilise celle en cache si encore en mémoire), et
       chiffre sous elle le contenu et un nouveau blob `VXFM` avec la génération
       `M+1`. Aucun `VXFK` n'est envoyé et aucune ligne `file_keys` n'est créée.
       Il s'agit d'une mise à jour de contenu, pas d'une rotation de clé.
-   7. Au commit (`POST /api/v1/uploads/{tus_id}/commit` avec `{ vxfm }`, voir [§6.5.6.1](#6561-commit)), le serveur vérifie : si `files.generation != tus_uploads.expected_current_generation`, le serveur retourne HTTP 409 avec la génération actuelle réelle dans le corps de la réponse et abandonne le téléversement. Le client **DOIT** réentrer dans la résolution de conflit depuis l'étape 1, ET l'utilisateur **DOIT** être reinvité car sa décision précédente était basée sur un état périmé.
+   7. Au commit (`POST /api/v1/uploads/{tus_id}/commit` avec `{ keyGeneration, vxfm }`, voir [§6.5.6.1](#6561-commit)), le serveur vérifie : si `files.generation != tus_uploads.expected_current_generation`, le serveur retourne HTTP 409 avec la génération actuelle réelle dans le corps de la réponse et abandonne le téléversement. Le client **DOIT** réentrer dans la résolution de conflit depuis l'étape 1, ET l'utilisateur **DOIT** être reinvité car sa décision précédente était basée sur un état périmé.
    8. Après validation réussie, le serveur valide atomiquement : incrémente `files.generation` à `M+1`, remplace le texte chiffré et `files.vxfm`, pose `content_key_generation` à la dernière `key_generation`, retourne 204.
 
    **Conserver les deux (copie en conflit) :**
@@ -2670,6 +2640,7 @@ Les changements incompatibles (l'un quelconque des suivants) nécessitent un inc
 - Suite cryptographique **OPAQUE**
 - Chaînes `info` **HKDF**
 - Formats binaires des blobs
+- **AAD** d'un blob : ses champs, leur ordre ou leur encodage
 - Algorithme d'encapsulation
 
 **Modèle de migration** : les nouvelles et anciennes versions du protocole coexistent dans le code. À la prochaine connexion sous l'ancienne version, le client invite l'utilisateur, effectue une nouvelle inscription **OPAQUE** sous les nouveaux paramètres, réencapsule `masterKey`, et met à jour la ligne utilisateur atomiquement. Les utilisateurs qui ne se reconnectent jamais restent sur l'ancienne version **jusqu'à l'annonce d'une fenêtre de migration forcée**.
@@ -3128,6 +3099,7 @@ La valeur est plafonnée par le maximum de l'offre. Une tâche planifiée suppri
 
 ## Historique des modifications
 
+- **40 :** le serveur ne garde que des parts de stockage entières, donc un décalage est toujours une limite de part de stockage, et le client envoie des parts entières (§6.5.7, §6.5.7.1). Le client continue depuis le décalage du serveur, en retard ou en avance sur celui qu'il attendait, et ne lance jamais le commit avant que tout soit stocké (§6.5.7). Un envoi n'est repris que pour le même fichier et la même génération, et la recherche écarte un envoi dont le fichier a reçu une nouvelle clé depuis son début (§6.5.6). Une version qui garde la clé du fichier nomme sa génération, à la création tus et au commit, refusée quand ce n'est plus la dernière (§6.5.6.1, §11.5.2). Un changement de l'AAD d'un blob incrémente la version du protocole (§13). Correction de l'index des envois actifs d'un contenu, qui est par fichier (§6.5.10). Aucun changement des formats de blob, des AAD ni des dérivations.
 - **39 :** `tus_uploads.file_id` n'est jamais `NULL`, et l'index de l'envoi actif d'un fichier ne filtre plus sur lui (§6.5.10). La recherche d'un envoi incomplet donne toujours son `fileId`, sous lequel une reprise chiffre ses segments suivants, nouveau fichier compris (§6.5.6).
 - **38 :** chaque envoi nomme son fichier à la création, `file_id`, refusé sans lui, copie en conflit comprise (§6.5.5, §11.5.2). Un commit ne prend son envoi que tant qu'il est encore incomplet, et qui supprime un envoi incomplet ne supprime ses objets que s'il a lui-même supprimé l'envoi (§6.5.6.1, §6.5.11). Mettre un fichier à la corbeille annule les envois de ses nouvelles versions, et une restauration et une suppression définitive du même élément ne se chevauchent jamais (§19.1, §19.2). La collection racine du compte n'est jamais mise à la corbeille, déplacée ou supprimée (§19.2). Les partages d'un expéditeur suspendu sont hors d'atteinte jusqu'à la levée de la suspension, sans être révoqués (§11).
 
